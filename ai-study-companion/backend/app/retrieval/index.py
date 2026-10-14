@@ -1,0 +1,178 @@
+"""
+app/retrieval/index.py
+Index construction and storage for Qdrant vector DB and BM25Okapi keyword search.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import pickle
+import re
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+from qdrant_client import QdrantClient
+from qdrant_client.models import (
+    Distance,
+    PayloadSchemaType,
+    PointStruct,
+    VectorParams,
+)
+from rank_bm25 import BM25Okapi
+
+from app.config import settings
+from app.ingestion.common import load_chunks
+from app.llm import embed_texts
+from app.schemas import Chunk
+
+logger = logging.getLogger(__name__)
+
+COLLECTION_NAME = "course"
+
+
+def _tokenize(text: str) -> list[str]:
+    """Tokenize text for BM25 search."""
+    return re.findall(r"\w+", text.lower())
+
+
+def build_index(chunks: list[Chunk]) -> None:
+    """Build Qdrant vector index and BM25 keyword index from chunks."""
+    if not chunks:
+        logger.warning("No chunks provided to build_index.")
+        return
+
+    logger.info("Building vector index for %d chunks...", len(chunks))
+
+    # 1. Contextual header embedding
+    embed_inputs = []
+    for c in chunks:
+        header = f"{c.topic or ''} | {', '.join(c.concept_ids)}"
+        full_text = f"{header}\n{c.text}"
+        embed_inputs.append(full_text)
+
+    vectors = embed_texts(embed_inputs, batch_size=32)
+
+    # 2. Qdrant local storage
+    client = QdrantClient(path=str(settings.QDRANT_DIR))
+    collections = [c.name for c in client.get_collections().collections]
+    if COLLECTION_NAME in collections:
+        client.delete_collection(COLLECTION_NAME)
+
+    client.create_collection(
+        collection_name=COLLECTION_NAME,
+        vectors_config=VectorParams(size=1024, distance=Distance.COSINE),
+    )
+
+    points = [
+        PointStruct(id=idx, vector=vectors[idx].tolist(), payload=chunk.model_dump())
+        for idx, chunk in enumerate(chunks)
+    ]
+    client.upsert(collection_name=COLLECTION_NAME, points=points)
+
+    # Create payload indexes for filtering
+    client.create_payload_index(
+        collection_name=COLLECTION_NAME,
+        field_name="topic",
+        field_schema=PayloadSchemaType.KEYWORD,
+    )
+    client.create_payload_index(
+        collection_name=COLLECTION_NAME,
+        field_name="concept_ids",
+        field_schema=PayloadSchemaType.KEYWORD,
+    )
+
+    logger.info("Qdrant index stored at %s (%d points)", settings.QDRANT_DIR, len(points))
+
+    # 3. BM25 keyword index
+    tokenized_corpus = [_tokenize(c.text) for c in chunks]
+    bm25 = BM25Okapi(tokenized_corpus)
+    bm25_data = {
+        "bm25": bm25,
+        "ids": [c.id for c in chunks],
+    }
+    settings.BM25_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with settings.BM25_PATH.open("wb") as f:
+        pickle.dump(bm25_data, f)
+
+    logger.info("BM25 index saved to %s", settings.BM25_PATH)
+
+
+@dataclass
+class Index:
+    """Loaded index singleton supporting dense and sparse retrieval."""
+    client: QdrantClient
+    bm25: Optional[BM25Okapi]
+    chunk_ids: list[str]
+    chunks: list[Chunk]
+    by_id: dict[str, Chunk]
+    concepts: dict[str, Any]
+    graph: dict[str, Any]
+
+    @classmethod
+    def load(cls) -> Index:
+        """Load Qdrant client, BM25, chunks, concepts, and graph."""
+        client = QdrantClient(path=str(settings.QDRANT_DIR))
+
+        bm25: Optional[BM25Okapi] = None
+        chunk_ids: list[str] = []
+        if settings.BM25_PATH.exists():
+            try:
+                with settings.BM25_PATH.open("rb") as f:
+                    bm25_data = pickle.load(f)
+                    bm25 = bm25_data.get("bm25")
+                    chunk_ids = bm25_data.get("ids", [])
+            except Exception as exc:
+                logger.warning("Could not load BM25 index: %s", exc)
+
+        chunks: list[Chunk] = []
+        if settings.CHUNKS_PATH.exists():
+            chunks = load_chunks(settings.CHUNKS_PATH)
+        by_id = {c.id: c for c in chunks}
+
+        concepts: dict[str, Any] = {}
+        if settings.CONCEPTS_PATH.exists():
+            try:
+                concepts = json.loads(settings.CONCEPTS_PATH.read_text(encoding="utf-8"))
+            except Exception as exc:
+                logger.warning("Could not load concepts.json: %s", exc)
+
+        graph: dict[str, Any] = {}
+        if settings.GRAPH_PATH.exists():
+            try:
+                graph = json.loads(settings.GRAPH_PATH.read_text(encoding="utf-8"))
+            except Exception as exc:
+                logger.warning("Could not load graph.json: %s", exc)
+
+        return cls(
+            client=client,
+            bm25=bm25,
+            chunk_ids=chunk_ids,
+            chunks=chunks,
+            by_id=by_id,
+            concepts=concepts,
+            graph=graph,
+        )
+
+    def get_chunk(self, chunk_id: str) -> Optional[Chunk]:
+        return self.by_id.get(chunk_id)
+
+
+_index_instance: Optional[Index] = None
+_index_lock = threading.Lock()
+
+
+def get_index() -> Index:
+    """Return the module-level singleton Index, loading lazily."""
+    global _index_instance
+    if _index_instance is None:
+        with _index_lock:
+            if _index_instance is None:
+                _index_instance = Index.load()
+    return _index_instance
+
+
+if __name__ == "__main__":
+    print("index.py syntax & imports: PASS")

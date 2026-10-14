@@ -1,0 +1,322 @@
+"""
+app/retrieval/answer.py
+Grounded question answering with two-gate refusal, citation verification, and learner context adaptation.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+from typing import Optional
+
+from pydantic import BaseModel
+
+from app import db
+from app.config import settings
+from app.llm import chat, chat_json
+from app.retrieval.index import get_index
+from app.retrieval.search import Hit, retrieve, rewrite_query
+from app.schemas import (
+    ChatRequest,
+    ChatResponse,
+    Citation,
+    ConceptRef,
+    QuestionPublic,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class _AnswerOut(BaseModel):
+    covered: bool
+    answer: str
+    used_sources: list[int] = []
+
+
+class _VerifyUnsupported(BaseModel):
+    unsupported: list[int] = []
+
+
+def _location_text(chunk: Any) -> str:
+    """Format location for prompt readability."""
+    loc = chunk.location
+    if "page" in loc:
+        return f"page {loc['page']}"
+    if "slide" in loc:
+        return f"slide {loc['slide']}"
+    if "start" in loc and "end" in loc:
+        return f"{loc['start']}s-{loc['end']}s"
+    if "start" in loc:
+        return f"at {loc['start']}s"
+    return "course excerpt"
+
+
+def _open_url(chunk: Any) -> str:
+    """Build open_url from chunk type and location.
+    pdf   -> /files/{source}#page={n}
+    slide -> /files/{source}#page={n}
+    video -> /files/{source}#t={start}
+    figure-> underlying source URL
+    """
+    loc = chunk.location
+    src = chunk.source
+    if chunk.type == "pdf" and "page" in loc:
+        return f"/files/{src}#page={loc['page']}"
+    if chunk.type == "slide" and "slide" in loc:
+        return f"/files/{src}#page={loc['slide']}"
+    if chunk.type == "video" and "start" in loc:
+        return f"/files/{src}#t={loc['start']}"
+    if chunk.type == "figure":
+        if "page" in loc:
+            return f"/files/{src}#page={loc['page']}"
+        if "slide" in loc:
+            return f"/files/{src}#page={loc['slide']}"
+        if "start" in loc:
+            return f"/files/{src}#t={loc['start']}"
+    return f"/files/{src}"
+
+
+def answer_question(req: ChatRequest) -> ChatResponse:
+    """Execute complete grounded answering pipeline."""
+    # 1. Query rewrite
+    history_dicts = [t.model_dump() for t in req.history]
+    query = rewrite_query(req.question, history_dicts)
+
+    # 2. Retrieve top chunks
+    hits = retrieve(query, topic=req.topic_scope, mode="hybrid_rerank")
+
+    # 3. Gate 1: Reranker score refusal threshold
+    top_score = hits[0].score if hits else -99.0
+    if not hits or top_score < settings.REFUSE_SCORE_THRESHOLD:
+        outside_note = None
+        if req.allow_outside:
+            prompt = (
+                f"Question: {req.question}\n"
+                "Give a concise, direct, helpful educational answer in at most 120 words."
+            )
+            try:
+                raw_outside = chat([{"role": "user", "content": prompt}], role="gen", temperature=0.3)
+                outside_note = f"⚠️ Not from your course material: {raw_outside.strip()}"
+            except Exception as exc:
+                logger.warning("Outside LLM answer failed: %s", exc)
+
+        return ChatResponse(
+            answer="This is not covered in your uploaded material.",
+            citations=[],
+            covered=False,
+            outside_note=outside_note,
+            debug={"top_score": top_score, "retrieved": [h.chunk.id for h in hits]},
+        )
+
+    # 4. Learner context adaptation
+    index = get_index()
+    candidate_cids = []
+    for h in hits:
+        for cid in h.chunk.concept_ids:
+            if cid not in candidate_cids:
+                candidate_cids.append(cid)
+
+    main_cid = candidate_cids[0] if candidate_cids else None
+    from app.learner import profile as learner_profile
+
+    mastery_map = learner_profile.get_concept_masteries(req.student_id, candidate_cids)
+    main_mastery = mastery_map.get(main_cid, settings.BKT_P_INIT) if main_cid else settings.BKT_P_INIT
+
+    if main_mastery < 0.4:
+        level_text = "beginner: use analogies, avoid jargon, explain step-by-step"
+    elif main_mastery < 0.7:
+        level_text = "intermediate: brief, clear, and direct"
+    else:
+        level_text = "advanced: concise, rigorous, add one deeper technical insight"
+
+    weak_prereqs_names = []
+    if main_cid:
+        weak_prereq_ids = learner_profile.weak_prerequisites(
+            req.student_id, main_cid, index.concepts, index.graph, threshold=0.4
+        )
+        for pid in weak_prereq_ids[:2]:
+            if pid in index.concepts:
+                weak_prereqs_names.append(index.concepts[pid]["name"])
+
+    weak_prereq_str = ", ".join(weak_prereqs_names) if weak_prereqs_names else "none"
+
+    # 5. Build prompt with numbered sources
+    sources_text = ""
+    for idx_num, h in enumerate(hits, start=1):
+        loc_str = _location_text(h.chunk)
+        sources_text += f"[{idx_num}] ({h.chunk.type}, {h.chunk.source_title}, {loc_str}) {h.chunk.text}\n\n"
+
+    system_prompt = (
+        "You are a course tutor. Answer ONLY using the numbered SOURCES below.\n"
+        '- Put the source number in square brackets after each claim, e.g. "Entropy never decreases in an isolated system [2]."\n'
+        '- If the SOURCES do not contain the answer, set "covered": false and say so. Do not use outside knowledge.\n'
+        f"- Explain in simple language. Student level: {level_text}\n"
+        f"- If a prerequisite is weak ({weak_prereq_str}), start with a one-sentence reminder of it (cited if possible).\n"
+        "- Maximum 180 words. Use LaTeX only if the sources do.\n"
+        'Return JSON: {"covered": bool, "answer": "...", "used_sources": [int]}'
+    )
+
+    user_prompt = f"Question: {req.question}\n\nSOURCES:\n{sources_text}"
+
+    try:
+        ans_obj: _AnswerOut = chat_json(
+            user_prompt, _AnswerOut, role="gen", system=system_prompt, temperature=0.3
+        )
+    except Exception as exc:
+        logger.warning("Answer LLM generation failed: %s", exc)
+        return ChatResponse(
+            answer="Could not generate answer from course material.",
+            citations=[],
+            covered=False,
+            debug={"top_score": top_score},
+        )
+
+    if not ans_obj.covered:
+        outside_note = None
+        if req.allow_outside:
+            prompt = (
+                f"Question: {req.question}\n"
+                "Give a concise, direct, helpful educational answer in at most 120 words."
+            )
+            raw_outside = chat([{"role": "user", "content": prompt}], role="gen", temperature=0.3)
+            outside_note = f"⚠️ Not from your course material: {raw_outside.strip()}"
+
+        return ChatResponse(
+            answer="This is not covered in your uploaded material.",
+            citations=[],
+            covered=False,
+            outside_note=outside_note,
+            debug={"top_score": top_score},
+        )
+
+    # 6. Validate citation numbers in the generated text
+    answer_text = ans_obj.answer
+    valid_source_nums = set(range(1, len(hits) + 1))
+    used_in_text = [int(m) for m in re.findall(r"\[(\d+)\]", answer_text)]
+    invalid_nums = [n for n in used_in_text if n not in valid_source_nums]
+
+    # Clean sentences citing non-existent sources
+    sentences = re.split(r"(?<=[.!?])\s+", answer_text)
+    clean_sentences = []
+    for s in sentences:
+        s_cites = [int(m) for m in re.findall(r"\[(\d+)\]", s)]
+        if all(c in valid_source_nums for c in s_cites):
+            clean_sentences.append(s)
+
+    answer_text = " ".join(clean_sentences).strip()
+
+    # If all citations were removed or invalid, flag not covered
+    active_cites = set(int(m) for m in re.findall(r"\[(\d+)\]", answer_text))
+    if not active_cites:
+        return ChatResponse(
+            answer="This is not covered in your uploaded material.",
+            citations=[],
+            covered=False,
+            debug={"top_score": top_score, "citation_failure": True},
+        )
+
+    # 7. Gate 2: Cross-model citation verification
+    if settings.VERIFY_CITATIONS and clean_sentences:
+        verify_prompt = (
+            f"Given these numbered sources:\n{sources_text}\n"
+            f"And this answer:\n{answer_text}\n\n"
+            "List the sentence numbers (1-indexed) that are NOT supported by the sources.\n"
+            'Return JSON: {"unsupported": [int, ...]}'
+        )
+        try:
+            v_res: _VerifyUnsupported = chat_json(
+                verify_prompt, _VerifyUnsupported, role="verify", temperature=0.1
+            )
+            if v_res.unsupported:
+                supported_sentences = [
+                    s for i, s in enumerate(clean_sentences, start=1) if i not in v_res.unsupported
+                ]
+                if len(supported_sentences) < len(clean_sentences) * 0.5:
+                    return ChatResponse(
+                        answer="This is not covered in your uploaded material.",
+                        citations=[],
+                        covered=False,
+                        debug={"gate2_failed": True},
+                    )
+                answer_text = " ".join(supported_sentences).strip()
+        except Exception as exc:
+            logger.warning("Gate 2 verification failed: %s", exc)
+
+    # 8. Build Citations for the frontend
+    citations: list[Citation] = []
+    for n in sorted(active_cites):
+        chunk = hits[n - 1].chunk
+        image_url = f"/media/{chunk.image_path}" if chunk.image_path else None
+        citations.append(
+            Citation(
+                n=n,
+                chunk_id=chunk.id,
+                source=chunk.source,
+                source_title=chunk.source_title,
+                type=chunk.type,
+                location=chunk.location,
+                snippet=chunk.text[:220],
+                open_url=_open_url(chunk),
+                image_url=image_url,
+            )
+        )
+
+    # 9. Learner update
+    learner_profile.chat_signal(req.student_id, candidate_cids)
+    db.log_event(req.student_id, "chat", {"question": req.question, "cids": candidate_cids})
+
+    # Concept references for UI
+    concept_refs = []
+    for cid in candidate_cids[:3]:
+        if cid in index.concepts:
+            concept_refs.append(
+                ConceptRef(
+                    concept_id=cid,
+                    name=index.concepts[cid]["name"],
+                    topic=index.concepts[cid]["topic"] or "",
+                    mastery=mastery_map.get(cid),
+                )
+            )
+
+    # 10. Follow-up check question if mastery < 0.7
+    check_q: Optional[QuestionPublic] = None
+    check_quiz_id: Optional[str] = None
+    if main_cid and main_mastery < 0.7:
+        from app.assessment import select as assessment_select
+
+        q_full = assessment_select.pick_one(req.student_id, main_cid)
+        if q_full:
+            import secrets
+
+            check_quiz_id = "qz_chk_" + secrets.token_hex(4)
+            db.create_quiz(
+                check_quiz_id, req.student_id, "practice", {"concepts": [main_cid]}, [q_full.id]
+            )
+            check_q = QuestionPublic(
+                id=q_full.id,
+                type=q_full.type,
+                question=q_full.question,
+                options=q_full.options,
+                topic=q_full.topic,
+                concept_ids=q_full.concept_ids,
+                difficulty=q_full.difficulty,
+                source_chunk_ids=q_full.source_chunk_ids,
+                unit=q_full.unit,
+            )
+
+    return ChatResponse(
+        answer=answer_text,
+        citations=citations,
+        covered=True,
+        concepts=concept_refs,
+        check_question=check_q,
+        debug={
+            "top_score": top_score,
+            "retrieved": [h.chunk.id for h in hits],
+            "check_quiz_id": check_quiz_id,
+        },
+    )
+
+
+if __name__ == "__main__":
+    print("answer.py syntax & imports: PASS")

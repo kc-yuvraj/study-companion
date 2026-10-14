@@ -1,0 +1,100 @@
+[
+  {
+    "id": "t001",
+    "question": "What is the second law of thermodynamics regarding entropy in an isolated system?",
+    "reference_answer": "In an isolated system, the total entropy never decreases over time; it remains constant only in reversible processes and increases in irreversible spontaneous processes.",
+    "type": "in_scope",
+    "topic": "thermodynamics",
+    "modality": "textbook",
+    "gold": [
+      {
+        "source": "textbook_ch3.pdf",
+        "location": { "page": 42 }
+      }
+    ]
+  },
+  {
+    "id": "t002",
+    "question": "How does the Carnot cycle achieve maximum theoretical efficiency between two thermal reservoirs?",
+    "reference_answer": "The Carnot cycle achieves maximum theoretical efficiency by executing two reversible isothermal processes and two reversible adiabatic processes between temperatures TH and TC.",
+    "type": "in_scope",
+    "topic": "thermodynamics",
+    "modality": "slide",
+    "gold": [
+      {
+        "source": "slides_thermo.pdf",
+        "location": { "slide": 14 }
+      }
+    ]
+  },
+  {
+    "id": "t003",
+    "question": "At what timestamp does the lecturer derive the Boltzmann entropy formula S = k_B * ln(Omega)?",
+    "reference_answer": "The lecturer introduces microstates Omega and derives S = k_B * ln(Omega) starting around 125 seconds into Lecture 3.",
+    "type": "in_scope",
+    "topic": "statistical_mechanics",
+    "modality": "video",
+    "gold": [
+      {
+        "source": "lec3_entropy.mp4",
+        "location": { "start": 125, "end": 180 }
+      }
+    ]
+  },
+  {
+    "id": "t004",
+    "question": "According to the temperature-entropy diagram on slide 8, what does the enclosed area represent?",
+    "reference_answer": "The area enclosed by the cycle on a T-s diagram represents the net heat added, which equals the net work output for a reversible cycle.",
+    "type": "in_scope",
+    "topic": "thermodynamics",
+    "modality": "figure",
+    "gold": [
+      {
+        "source": "slides_thermo.pdf",
+        "location": { "slide": 8 }
+      }
+    ]
+  },
+  {
+    "id": "t005",
+    "question": "What is the relationship between Helmholtz free energy F and internal energy U?",
+    "reference_answer": "Helmholtz free energy is defined as F = U - TS, representing the maximum reversible work obtainable from a closed isothermal-isochoric system.",
+    "type": "in_scope",
+    "topic": "thermodynamics",
+    "modality": "cross_modal",
+    "gold": [
+      {
+        "source": "textbook_ch3.pdf",
+        "location": { "page": 65 }
+      },
+      {
+        "source": "slides_thermo.pdf",
+        "location": { "slide": 21 }
+      }
+    ]
+  },
+  {
+    "id": "t061",
+    "question": "What is the capital of France?",
+    "type": "off_scope",
+    "sub_type": "unrelated"
+  },
+  {
+    "id": "t062",
+    "question": "How do you configure an Apache Kafka cluster for partition rebalancing?",
+    "type": "off_scope",
+    "sub_type": "unrelated"
+  },
+  {
+    "id": "t071",
+    "question": "What is the quantum mechanical derivation of Hawking radiation from black hole event horizons?",
+    "type": "off_scope",
+    "sub_type": "related_domain"
+  },
+  {
+    "id": "t072",
+    "question": "Explain the chemical synthesis of lithium hexafluorophosphate in organic carbonate electrolytes.",
+    "type": "off_scope",
+    "sub_type": "related_domain"
+  }
+]

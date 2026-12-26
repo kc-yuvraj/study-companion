@@ -1,0 +1,19 @@
+{
+  "n_in_scope": 18,
+  "n_off_topic": 8,
+  "retrieval": {
+    "recall_at_1": 1.0,
+    "recall_at_5": 1.0,
+    "mrr": 1.0
+  },
+  "refusal": {
+    "threshold": 0.35,
+    "off_topic_refusal_accuracy": 1.0,
+    "in_scope_false_refusal_rate": 0.0,
+    "min_in_scope_top_score": 0.588,
+    "max_off_topic_top_score": -10.748
+  },
+  "embedding_model": "BAAI/bge-small-en-v1.5",
+  "reranker": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+  "answer_generation_eval": "run separately with API keys + live chat checks; not measured here"
+}

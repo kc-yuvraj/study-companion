@@ -1,63 +1,54 @@
-# AI Study Companion — Team Guide & Quick Start
+# Study Companion — Developer Quick Start
 
-Multimodal AI Hackathon 2026 · Track D: Personalized Tutoring & Adaptive Learning
+The full guide is in the repository root [`README.md`](../../README.md).
 
----
+## Run the demo
 
-## 1. Quick Start
+```powershell
+# from the repository root
+.\.venv\Scripts\Activate.ps1
 
-### Phase A: Offline Knowledge Base Build (Kaggle/Colab GPU)
-1. Upload your course lecture videos (.mp4), textbooks (.pdf), and slide decks (.pdf/.pptx) to `data/uploads/`.
-2. Configure `.env` with your API keys.
-3. Install build dependencies:
-   ```bash
-   pip install -r requirements-build.txt
-   ```
-4. Run the knowledge base ingestion & concept DAG build:
-   ```bash
-   python scripts/build_kb.py --input data/uploads --stages ingest,concepts,index
-   ```
-5. Pre-build and verify the question bank:
-   ```bash
-   python scripts/build_bank.py
-   ```
-6. Compress the `data/` directory and download to your local serving machine.
+cd ai-study-companion\backend
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
 
----
+Open http://127.0.0.1:8000. The first start builds the tracked demo course in `backend/seed/demo`.
 
-### Phase B: Local Serving (Laptop)
-1. Unzip `data/` into `backend/data/`.
-2. Install lightweight serving dependencies:
-   ```bash
-   pip install -r requirements-serve.txt
-   ```
-3. Run the backend server:
-   ```bash
-   uvicorn app.main:app --port 8000 --reload
-   ```
-4. Run pre-demo smoke tests:
-   ```bash
-   python scripts/smoke_test.py
-   ```
+## Optional API keys
 
----
+Copy `backend/.env.example` to `backend/.env` and fill the provider/model values. With no keys, the app runs in **Demo mode** (local retrieval, seeded bank, offline rubric grading). With keys, chat/Teach It Back/vision switch to live LLM calls.
 
-## 2. API Contract Summary
+## Useful commands
 
-Base URL: `http://localhost:8000` (FastAPI Swagger interactive docs at `/docs`)
+```powershell
+# tests (isolated temp data, hash embeddings, no network)
+cd ai-study-companion\backend
+python -B -m pytest -q
 
-| Route | Method | Description |
-|---|---|---|
-| `/health` | GET | Check service and knowledge base status |
-| `/students` | POST | Register student with onboarding diagnostic intake |
-| `/chat` | POST | Grounded Q&A with citations, refusal, and check question |
-| `/source/{chunk_id}` | GET | Returns chunk metadata and exact file page/time link |
-| `/quiz` | POST | Generate adaptive or diagnostic quiz |
-| `/quiz/{quiz_id}/submit` | POST | Grade submission, update BKT, return citations |
-| `/quiz/{quiz_id}/report` | GET | Post-quiz analysis, misconceptions & study links |
-| `/learner/{id}/mastery` | GET | Per-topic and per-concept mastery with forgetting decay |
-| `/learner/{id}/schedule` | GET | Personalized study schedule with forgetting curve |
-| `/learner/{id}/flashcards` | GET | Flashcard revision for weak concepts |
-| `/graph` | GET | Concept dependency graph with mastery coloring |
-| `/library` | GET | List indexed course materials |
-| `/ingest` | POST | Demo-sized multipart upload |
+# measured retrieval/refusal pilot
+python -B eval\run_eval.py
+
+# rebuild tracked demo course seed
+python scripts\build_demo_seed.py
+```
+
+## Frontend
+
+The built React app is in `ai-study-companion/frontend/dist` and served by FastAPI. To work on it:
+
+```powershell
+cd ai-study-companion\frontend
+npm install
+npm run dev            # http://127.0.0.1:5173 with backend at :8000
+npm run build          # re-creates dist/ for FastAPI to serve
+```
+
+## Where things live
+
+- `app/api/study.py` — dashboard, subjects, backlog, streak, plan, Teach Me, Teach It Back, lessons
+- `app/api/vision.py` — image chat, handwritten numerical step review, optional Sarvam transcription
+- `app/services/` — planner, teach_me, teach_back, lessons, progress, text matching
+- `app/demo_seed.py` — idempotent runtime seed/bootstrap
+- `app/db.py` — SQLite schema + helpers for new tables
+- `backend/seed/demo/` — tracked original course pages, JSON seed, PDFs
+- `backend/eval/run_eval.py` — real measured retrieval/refusal evaluation

@@ -38,6 +38,8 @@ class Settings(BaseSettings):
     FALLBACK_MODEL: str = ""
     # OpenCode Go expects a stable x-opencode-session header on chat requests.
     OPENCODE_SESSION_ID: str = "study-companion-session"
+    # Optional vision model on the fallback provider, used only if the primary vision call fails.
+    VISION_FALLBACK_MODEL: str = ""
 
     # Optional voice input provider. Browser Web Speech is the free fallback.
     SARVAM_API_KEY: str = ""
@@ -52,6 +54,9 @@ class Settings(BaseSettings):
     # Test/very-low-resource options; defaults use the real local models.
     USE_HASH_EMBEDDINGS: bool = False
     USE_RERANKER: bool = True
+    # NVIDIA NIM reasoning models spend a long time "thinking" by default;
+    # disabling thinking keeps tutoring responses fast and structured outputs reliable.
+    NVIDIA_DISABLE_THINKING: bool = True
 
     # ------------------------------------------------------------------ #
     # Chunking

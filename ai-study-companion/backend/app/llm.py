@@ -151,7 +151,12 @@ def _role_configs(role: str) -> list[tuple[str, str, str]]:
             configs.append(gen)
 
     # Vision needs a real vision-language model; don't silently send images to a text model.
-    if role != "vision":
+    if role == "vision":
+        fb = _fallback_config()
+        vision_model = settings.VISION_FALLBACK_MODEL.strip()
+        if fb and vision_model:
+            configs.append((fb[0], fb[1], vision_model))
+    else:
         fb = _fallback_config()
         if fb and fb not in configs:
             configs.append(fb)
@@ -205,18 +210,22 @@ def _role_config(role: str) -> tuple[str, str, str]:
 # ------------------------------------------------------------------ #
 
 def _call_with_retry(client: OpenAI, model: str, messages: list[dict],
-                     temperature: float, max_tokens: int) -> str:
+                     temperature: float, max_tokens: int,
+                     extra_body: Optional[dict] = None) -> str:
     _rate_limiter.acquire()
     backoff = 1.0
     last_exc: Exception = RuntimeError("no attempt made")
     for attempt in range(3):
         try:
-            resp = client.chat.completions.create(
+            kwargs = dict(
                 model=model,
                 messages=messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
             )
+            if extra_body:
+                kwargs["extra_body"] = extra_body
+            resp = client.chat.completions.create(**kwargs)
             content = resp.choices[0].message.content or ""
             return content
         except Exception as exc:
@@ -254,7 +263,10 @@ def chat(messages: list[dict], role: str = "gen", temperature: float = 0.3,
         try:
             t0 = time.perf_counter()
             client = _get_client(base_url, api_key)
-            result = _call_with_retry(client, model, messages, temperature, max_tokens)
+            extra_body = None
+            if "integrate.api.nvidia.com" in base_url and settings.NVIDIA_DISABLE_THINKING:
+                extra_body = {"chat_template_kwargs": {"enable_thinking": False}}
+            result = _call_with_retry(client, model, messages, temperature, max_tokens, extra_body=extra_body)
             elapsed = time.perf_counter() - t0
             logger.info("LLM role=%s model=%s tokens≈%d latency=%.2fs", role, model, len(result) // 4, elapsed)
             _cache_set(ckey, result)
@@ -334,6 +346,8 @@ def vision(prompt: str, image_path: str, role: str = "vision") -> str:
             result = _call_with_retry(
                 _get_client(base_url, api_key), model, messages,
                 temperature=0.1, max_tokens=1400,
+                extra_body=({"chat_template_kwargs": {"enable_thinking": False}}
+                            if "integrate.api.nvidia.com" in base_url and settings.NVIDIA_DISABLE_THINKING else None),
             )
             logger.info("vision role=%s model=%s latency=%.2fs", role, model, time.perf_counter() - t0)
             _cache_set(ckey, result)

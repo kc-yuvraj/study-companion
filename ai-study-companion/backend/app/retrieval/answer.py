@@ -260,9 +260,15 @@ def answer_question(req: ChatRequest) -> ChatResponse:
         and llm_available("verify")
     ):
         verify_prompt = (
-            f"Given these numbered sources:\n{sources_text}\n"
-            f"And this answer:\n{answer_text}\n\n"
-            "List the sentence numbers (1-indexed) that are NOT supported by the sources.\n"
+            "You are a careful, fair citation checker for a study tutor.\n"
+            "The SOURCES are excerpts from the student's course notes. The ANSWER is a tutor's explanation.\n"
+            "A sentence is SUPPORTED if its meaning follows from the sources, even if it is a paraphrase, "
+            "uses synonyms, or combines ideas from the sources. Do not reject a sentence just because it "
+            "is not word-for-word in a source. Only mark a sentence UNSUPPORTED if it makes a factual "
+            "claim that is absent from AND cannot be reasonably inferred from the sources, or contradicts them.\n\n"
+            f"SOURCES:\n{sources_text}\n"
+            f"ANSWER SENTENCES:\n{answer_text}\n\n"
+            "List only the 1-indexed sentence numbers that are truly unsupported. If all sentences are supported, return [].\n"
             'Return JSON: {"unsupported": [int, ...]}'
         )
         try:

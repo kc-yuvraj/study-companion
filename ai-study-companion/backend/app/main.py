@@ -18,6 +18,8 @@ from app.api.ingest import router as ingest_router
 from app.api.learner import router as learner_router
 from app.api.media import router as media_router
 from app.api.quiz import router as quiz_router
+from app.api.study import router as study_router
+from app.api.vision import router as vision_router
 from app.config import settings
 from app.retrieval.index import get_index
 
@@ -31,6 +33,11 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan context manager: run startup initializations."""
+    from app.demo_seed import ensure_demo_ready
+
+    logger.info("Bootstrapping demo course and student...")
+    ensure_demo_ready()
+
     logger.info("Initializing SQLite database...")
     db.init_db()
 
@@ -79,6 +86,8 @@ app.include_router(quiz_router)
 app.include_router(learner_router)
 app.include_router(media_router)
 app.include_router(ingest_router)
+app.include_router(study_router)
+app.include_router(vision_router)
 
 # Mount static file directories for PDF pages, video frames, and original uploads
 app.mount("/media", StaticFiles(directory=str(settings.MEDIA_DIR)), name="media")
@@ -110,7 +119,16 @@ async def health_check() -> dict:
         "chunks": chunks_count,
         "concepts": concepts_count,
         "questions": questions_count,
+        "live_llm": bool(settings.llm_ready),
+        "vision": bool(settings.vision_ready),
+        "mode": "live" if settings.llm_ready else "demo",
     }
+
+
+# Production single-server mode: serve the built React app (if present) from FastAPI.
+# API and /media, /files routes above take precedence because the mount is added last.
+if settings.frontend_dist.exists() and (settings.frontend_dist / "index.html").exists():
+    app.mount("/", StaticFiles(directory=str(settings.frontend_dist), html=True), name="frontend")
 
 
 if __name__ == "__main__":

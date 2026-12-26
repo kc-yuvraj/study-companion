@@ -26,6 +26,7 @@ def make_schedule(
     concepts: dict[str, Any],
     graph: dict[str, Any],
     start: Optional[date] = None,
+    subject_id: Optional[str] = None,
 ) -> ScheduleOut:
     """Build a personalized, deterministic study schedule leading up to exam date."""
     start_date = start or date.today()
@@ -95,7 +96,7 @@ def make_schedule(
 
             # Citation lookup from top chunk
             top_cite: Optional[Citation] = None
-            hits = retrieve(cname, concept_ids=[cid], top_n=1)
+            hits = retrieve(cname, concept_ids=[cid], top_n=1, subject_id=subject_id)
             chunk_type = "pdf"
             if hits:
                 top_chunk = hits[0].chunk

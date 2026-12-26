@@ -15,6 +15,7 @@ from typing import Any, Optional
 
 from app.config import settings
 from app.schemas import QuestionFull, StudentOut
+from app.subjects import normalize_subject_id
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +108,7 @@ def init_db() -> None:
 
             CREATE TABLE IF NOT EXISTS questions (
                 id          TEXT PRIMARY KEY,
+                subject_id  TEXT DEFAULT 'general',
                 cluster_id  TEXT DEFAULT '',
                 topic       TEXT,
                 concept_ids TEXT DEFAULT '[]',
@@ -122,7 +124,91 @@ def init_db() -> None:
                 payload     TEXT,
                 ts          TEXT
             );
+
+            CREATE TABLE IF NOT EXISTS student_subjects (
+                student_id  TEXT NOT NULL,
+                subject_id  TEXT NOT NULL,
+                exam_date   TEXT,
+                priority    REAL DEFAULT 1.0,
+                daily_minutes INT DEFAULT 45,
+                created_at  TEXT,
+                PRIMARY KEY(student_id, subject_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS study_activity (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                student_id  TEXT NOT NULL,
+                activity_type TEXT NOT NULL,
+                subject_id  TEXT,
+                concept_id  TEXT,
+                minutes     REAL DEFAULT 5,
+                ref_id      TEXT,
+                occurred_on TEXT NOT NULL,
+                ts          TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS backlog_items (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                student_id  TEXT NOT NULL,
+                subject_id  TEXT,
+                concept_id  TEXT,
+                activity_type TEXT NOT NULL,
+                title       TEXT,
+                reason      TEXT,
+                priority    REAL DEFAULT 1.0,
+                status      TEXT DEFAULT 'open',
+                created_at  TEXT,
+                resolved_at TEXT,
+                plan_id     TEXT,
+                step_id     TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS teach_plans (
+                id          TEXT PRIMARY KEY,
+                student_id  TEXT NOT NULL,
+                subject_ids TEXT DEFAULT '[]',
+                concept_scope TEXT DEFAULT '[]',
+                created_at  TEXT,
+                updated_at  TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS teach_plan_steps (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                plan_id     TEXT NOT NULL,
+                position    INT NOT NULL,
+                step_type   TEXT NOT NULL,
+                concept_id  TEXT NOT NULL,
+                subject_id  TEXT,
+                title       TEXT,
+                status      TEXT DEFAULT 'pending',
+                estimated_minutes INT DEFAULT 8,
+                completed_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS teachback_sessions (
+                id          TEXT PRIMARY KEY,
+                student_id  TEXT NOT NULL,
+                concept_id  TEXT NOT NULL,
+                subject_id  TEXT,
+                explanation TEXT,
+                strengths   TEXT DEFAULT '[]',
+                gaps        TEXT DEFAULT '[]',
+                rubric_coverage REAL DEFAULT 0,
+                follow_up   TEXT,
+                follow_up_keywords TEXT DEFAULT '[]',
+                follow_up_answered INT DEFAULT 0,
+                follow_up_correct INT,
+                follow_up_feedback TEXT,
+                created_at  TEXT NOT NULL
+            );
         """)
+        # Lightweight migration for databases created before subject scoping existed.
+        q_cols = {row[1] for row in conn.execute("PRAGMA table_info(questions)").fetchall()}
+        if "subject_id" not in q_cols:
+            conn.execute("ALTER TABLE questions ADD COLUMN subject_id TEXT DEFAULT 'general'")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_questions_subject ON questions(subject_id)"
+        )
         conn.commit()
     logger.info("DB initialized at %s", settings.DB_PATH)
 
@@ -287,11 +373,11 @@ def load_bank_into_db(path: str | Path) -> int:
                 q = QuestionFull.model_validate_json(line)
                 conn.execute(
                     """INSERT OR IGNORE INTO questions
-                       (id,cluster_id,topic,concept_ids,type,difficulty,body)
-                       VALUES(?,?,?,?,?,?,?)""",
+                       (id,cluster_id,topic,concept_ids,type,difficulty,subject_id,body)
+                       VALUES(?,?,?,?,?,?,?,?)""",
                     (q.id, q.cluster_id, q.topic,
                      json.dumps(q.concept_ids), q.type, q.difficulty,
-                     q.model_dump_json()),
+                     q.subject_id, q.model_dump_json()),
                 )
                 count += 1
         conn.commit()
@@ -305,14 +391,24 @@ def query_questions(
     difficulty: int | None = None,
     exclude_clusters: set[str] | None = None,
     limit: int = 50,
+    subject_id: str | None = None,
 ) -> list[QuestionFull]:
-    """Query the question bank with filters."""
-    rows = _get_conn().execute("SELECT body FROM questions").fetchall()
+    """Query the question bank with filters, optionally scoped to one subject."""
+    sid = normalize_subject_id(subject_id)
+    conn = _get_conn()
+    if sid:
+        rows = conn.execute(
+            "SELECT body FROM questions WHERE subject_id=?", (sid,)
+        ).fetchall()
+    else:
+        rows = conn.execute("SELECT body FROM questions").fetchall()
     questions: list[QuestionFull] = []
     for r in rows:
         try:
             q = QuestionFull.model_validate_json(r[0])
         except Exception:
+            continue
+        if sid and q.subject_id != sid:
             continue
         if concepts and not any(c in q.concept_ids for c in concepts):
             continue
@@ -416,6 +512,311 @@ def mark_diagnostic_done(student_id: str) -> None:
             "UPDATE students SET diagnostic_done=1 WHERE id=?", (student_id,)
         )
         conn.commit()
+
+
+def update_student(student_id: str, *, name: str | None = None,
+                   exam_date: str | None = None, daily_minutes: int | None = None,
+                   self_levels: dict | None = None) -> Optional[dict]:
+    """Update basic student settings. Partial update; returns refreshed student."""
+    current = get_student(student_id)
+    if current is None:
+        return None
+    conn = _get_conn()
+    with _lock:
+        conn.execute(
+            """UPDATE students SET name=?, exam_date=?, daily_minutes=?, self_levels=?
+               WHERE id=?""",
+            (
+                name if name is not None else current["name"],
+                exam_date if exam_date is not None else current.get("exam_date"),
+                daily_minutes if daily_minutes is not None else current.get("daily_minutes", 60),
+                json.dumps(self_levels if self_levels is not None else current.get("self_levels", {})),
+                student_id,
+            ),
+        )
+        conn.commit()
+    return get_student(student_id)
+
+
+def load_bank_into_db_single(q: QuestionFull) -> None:
+    """Insert one verified question into the bank (idempotent)."""
+    conn = _get_conn()
+    with _lock:
+        conn.execute(
+            """INSERT OR IGNORE INTO questions
+               (id,cluster_id,topic,concept_ids,type,difficulty,subject_id,body)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            (q.id, q.cluster_id, q.topic, json.dumps(q.concept_ids), q.type,
+             q.difficulty, q.subject_id, q.model_dump_json()),
+        )
+        conn.commit()
+
+
+# ------------------------------------------------------------------ #
+# Student subjects / personal timetable
+# ------------------------------------------------------------------ #
+
+def upsert_student_subject(student_id: str, subject_id: str, *,
+                           exam_date: str | None = None, priority: float = 1.0,
+                           daily_minutes: int = 45) -> None:
+    conn = _get_conn()
+    with _lock:
+        conn.execute(
+            """INSERT INTO student_subjects
+               (student_id,subject_id,exam_date,priority,daily_minutes,created_at)
+               VALUES(?,?,?,?,?,?)
+               ON CONFLICT(student_id,subject_id) DO UPDATE SET
+                 exam_date=excluded.exam_date,
+                 priority=excluded.priority,
+                 daily_minutes=excluded.daily_minutes""",
+            (student_id, subject_id, exam_date, float(priority), int(daily_minutes), _now()),
+        )
+        conn.commit()
+
+
+def get_student_subjects(student_id: str) -> list[dict]:
+    rows = _get_conn().execute(
+        "SELECT * FROM student_subjects WHERE student_id=? ORDER BY priority DESC, subject_id",
+        (student_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_student_subject(student_id: str, subject_id: str) -> Optional[dict]:
+    row = _get_conn().execute(
+        "SELECT * FROM student_subjects WHERE student_id=? AND subject_id=?",
+        (student_id, subject_id),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def delete_student_subject(student_id: str, subject_id: str) -> None:
+    conn = _get_conn()
+    with _lock:
+        conn.execute(
+            "DELETE FROM student_subjects WHERE student_id=? AND subject_id=?",
+            (student_id, subject_id),
+        )
+        conn.commit()
+
+
+# ------------------------------------------------------------------ #
+# Active study activity + streak
+# ------------------------------------------------------------------ #
+
+def add_activity(student_id: str, activity_type: str, *, subject_id: str | None = None,
+                 concept_id: str | None = None, minutes: float = 5,
+                 ref_id: str | None = None, occurred_on: str | None = None) -> int:
+    """Record a meaningful study action. Returns total activities today for this type/id."""
+    from datetime import date
+    day = occurred_on or date.today().isoformat()
+    conn = _get_conn()
+    with _lock:
+        cur = conn.execute(
+            """INSERT INTO study_activity
+               (student_id,activity_type,subject_id,concept_id,minutes,ref_id,occurred_on,ts)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            (student_id, activity_type, subject_id, concept_id, float(minutes),
+             ref_id, day, _now()),
+        )
+        conn.commit()
+        return int(cur.lastrowid)
+
+
+def get_activity_days(student_id: str, limit: int = 60) -> list[str]:
+    rows = _get_conn().execute(
+        "SELECT DISTINCT occurred_on FROM study_activity WHERE student_id=? ORDER BY occurred_on DESC LIMIT ?",
+        (student_id, limit),
+    ).fetchall()
+    return [r[0] for r in rows]
+
+
+def get_recent_activity(student_id: str, limit: int = 20) -> list[dict]:
+    rows = _get_conn().execute(
+        "SELECT * FROM study_activity WHERE student_id=? ORDER BY id DESC LIMIT ?",
+        (student_id, limit),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def count_activity_today(student_id: str, activity_type: str | None = None) -> int:
+    from datetime import date
+    day = date.today().isoformat()
+    if activity_type:
+        row = _get_conn().execute(
+            "SELECT count(*) FROM study_activity WHERE student_id=? AND occurred_on=? AND activity_type=?",
+            (student_id, day, activity_type),
+        ).fetchone()
+    else:
+        row = _get_conn().execute(
+            "SELECT count(*) FROM study_activity WHERE student_id=? AND occurred_on=?",
+            (student_id, day),
+        ).fetchone()
+    return int(row[0]) if row else 0
+
+
+# ------------------------------------------------------------------ #
+# Backlog (skipped but remembered)
+# ------------------------------------------------------------------ #
+
+def create_backlog_item(student_id: str, *, activity_type: str, title: str,
+                        subject_id: str | None = None, concept_id: str | None = None,
+                        reason: str | None = None, priority: float = 1.0,
+                        plan_id: str | None = None, step_id: str | None = None) -> int:
+    conn = _get_conn()
+    with _lock:
+        cur = conn.execute(
+            """INSERT INTO backlog_items
+               (student_id,subject_id,concept_id,activity_type,title,reason,priority,status,created_at,plan_id,step_id)
+               VALUES(?,?,?,?,?,?,?,'open',?,?,?)""",
+            (student_id, subject_id, concept_id, activity_type, title, reason,
+             float(priority), _now(), plan_id, step_id),
+        )
+        conn.commit()
+        return int(cur.lastrowid)
+
+
+def get_backlog(student_id: str, *, include_done: bool = False) -> list[dict]:
+    base = "SELECT * FROM backlog_items WHERE student_id=?"
+    params: list = [student_id]
+    if not include_done:
+        base += " AND status='open'"
+    base += " ORDER BY priority DESC, id DESC"
+    return [dict(r) for r in _get_conn().execute(base, params).fetchall()]
+
+
+def get_backlog_item(item_id: int) -> Optional[dict]:
+    row = _get_conn().execute("SELECT * FROM backlog_items WHERE id=?", (item_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def resolve_backlog_item(item_id: int) -> Optional[dict]:
+    conn = _get_conn()
+    with _lock:
+        conn.execute(
+            "UPDATE backlog_items SET status='done', resolved_at=? WHERE id=? AND status='open'",
+            (_now(), item_id),
+        )
+        conn.commit()
+    return get_backlog_item(item_id)
+
+
+def count_backlog(student_id: str) -> int:
+    row = _get_conn().execute(
+        "SELECT count(*) FROM backlog_items WHERE student_id=? AND status='open'",
+        (student_id,),
+    ).fetchone()
+    return int(row[0]) if row else 0
+
+
+# ------------------------------------------------------------------ #
+# Teach Me plans
+# ------------------------------------------------------------------ #
+
+def create_teach_plan(plan_id: str, student_id: str, subject_ids: list[str],
+                      concept_scope: list[str], steps: list[dict]) -> None:
+    conn = _get_conn()
+    with _lock:
+        conn.execute(
+            """INSERT INTO teach_plans(id,student_id,subject_ids,concept_scope,created_at,updated_at)
+               VALUES(?,?,?,?,?,?)""",
+            (plan_id, student_id, json.dumps(subject_ids), json.dumps(concept_scope), _now(), _now()),
+        )
+        for pos, s in enumerate(steps):
+            conn.execute(
+                """INSERT INTO teach_plan_steps
+                   (plan_id,position,step_type,concept_id,subject_id,title,status,estimated_minutes)
+                   VALUES(?,?,?,?,?,?,?,?)""",
+                (plan_id, pos, s["step_type"], s["concept_id"], s.get("subject_id"),
+                 s.get("title"), "pending", int(s.get("estimated_minutes", 8))),
+            )
+        conn.commit()
+
+
+def get_teach_plan(plan_id: str, student_id: str | None = None) -> Optional[dict]:
+    if student_id:
+        row = _get_conn().execute(
+            "SELECT * FROM teach_plans WHERE id=? AND student_id=?", (plan_id, student_id)
+        ).fetchone()
+    else:
+        row = _get_conn().execute("SELECT * FROM teach_plans WHERE id=?", (plan_id,)).fetchone()
+    if not row:
+        return None
+    d = dict(row)
+    d["subject_ids"] = json.loads(d.get("subject_ids") or "[]")
+    d["concept_scope"] = json.loads(d.get("concept_scope") or "[]")
+    steps = [dict(r) for r in _get_conn().execute(
+        "SELECT * FROM teach_plan_steps WHERE plan_id=? ORDER BY position", (plan_id,)
+    ).fetchall()]
+    d["steps"] = steps
+    return d
+
+
+def update_teach_step(step_id: int, status: str) -> Optional[dict]:
+    conn = _get_conn()
+    with _lock:
+        conn.execute(
+            "UPDATE teach_plan_steps SET status=?, completed_at=? WHERE id=?",
+            (status, _now() if status in ("completed", "skipped") else None, step_id),
+        )
+        conn.execute(
+            "UPDATE teach_plans SET updated_at=? WHERE id=(SELECT plan_id FROM teach_plan_steps WHERE id=?)",
+            (_now(), step_id),
+        )
+        conn.commit()
+    row = _get_conn().execute("SELECT * FROM teach_plan_steps WHERE id=?", (step_id,)).fetchone()
+    return dict(row) if row else None
+
+
+# ------------------------------------------------------------------ #
+# Teach It Back sessions
+# ------------------------------------------------------------------ #
+
+def create_teachback_session(session_id: str, student_id: str, concept_id: str,
+                             subject_id: str | None, explanation: str,
+                             strengths: list[str], gaps: list[str],
+                             rubric_coverage: float, follow_up: str,
+                             follow_up_keywords: list[str]) -> None:
+    conn = _get_conn()
+    with _lock:
+        conn.execute(
+            """INSERT INTO teachback_sessions
+               (id,student_id,concept_id,subject_id,explanation,strengths,gaps,rubric_coverage,
+                follow_up,follow_up_keywords,created_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            (session_id, student_id, concept_id, subject_id, explanation,
+             json.dumps(strengths), json.dumps(gaps), float(rubric_coverage),
+             follow_up, json.dumps(follow_up_keywords), _now()),
+        )
+        conn.commit()
+
+
+def get_teachback_session(session_id: str) -> Optional[dict]:
+    row = _get_conn().execute("SELECT * FROM teachback_sessions WHERE id=?", (session_id,)).fetchone()
+    if not row:
+        return None
+    d = dict(row)
+    d["strengths"] = json.loads(d.get("strengths") or "[]")
+    d["gaps"] = json.loads(d.get("gaps") or "[]")
+    d["follow_up_keywords"] = json.loads(d.get("follow_up_keywords") or "[]")
+    return d
+
+
+def update_teachback_followup(session_id: str, correct: bool, feedback: str,
+                              strengths: list[str], gaps: list[str],
+                              rubric_coverage: float) -> Optional[dict]:
+    conn = _get_conn()
+    with _lock:
+        conn.execute(
+            """UPDATE teachback_sessions
+               SET follow_up_answered=1, follow_up_correct=?, follow_up_feedback=?,
+                   strengths=?, gaps=?, rubric_coverage=?
+               WHERE id=?""",
+            (1 if correct else 0, feedback, json.dumps(strengths), json.dumps(gaps),
+             float(rubric_coverage), session_id),
+        )
+        conn.commit()
+    return get_teachback_session(session_id)
 
 
 if __name__ == "__main__":

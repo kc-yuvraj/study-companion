@@ -153,7 +153,7 @@ def _extract_keyframes(
     return kept_frames
 
 
-def ingest_video(path: str) -> list[Chunk]:
+def ingest_video(path: str, subject_id: str = "general") -> list[Chunk]:
     """Ingest a video file into transcript chunks + figure chunks."""
     video_path = Path(path)
     if not video_path.exists():
@@ -179,6 +179,7 @@ def ingest_video(path: str) -> list[Chunk]:
             source_title=source_title,
             location={"start": w["start"], "end": w["end"]},
             lang=lang,
+            subject_id=subject_id,
         )
         chunks.append(c)
 
@@ -198,6 +199,7 @@ def ingest_video(path: str) -> list[Chunk]:
             source_title=source_title,
             location={"start": timestamp_s},
             hint=hint,
+            subject_id=subject_id,
         )
         if fig_chunk is not None:
             fig_chunk.image_path = frame_path.name

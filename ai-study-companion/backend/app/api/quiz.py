@@ -110,6 +110,11 @@ async def submit_quiz(quiz_id: str, body: SubmitIn) -> SubmitOut:
     )
 
     db.mark_quiz_submitted(quiz_id)
+    subject_id = (quiz.get("scope") or {}).get("subject_id")
+    minutes = 4.0
+    if any(a.time_taken_s for a in body.answers):
+        minutes = max(1.0, sum(float(a.time_taken_s or 0) for a in body.answers) / 60.0)
+    db.add_activity(student_id, "quiz", subject_id=subject_id, minutes=round(minutes, 1), ref_id=quiz_id)
 
     n_total = len(quiz["question_ids"])
     overall_score = total_score / n_total if n_total else 0.0

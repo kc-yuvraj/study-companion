@@ -1,0 +1,134 @@
+{
+  "thermo__energy": {
+    "name": "Internal Energy and the First Law",
+    "topic": "thermo__laws",
+    "subject_id": "thermodynamics",
+    "has_formula": true,
+    "aliases": [
+      "first law",
+      "delta U",
+      "internal energy"
+    ],
+    "chunk_ids": [
+      "6f692242"
+    ]
+  },
+  "thermo__entropy": {
+    "name": "Entropy and the Second Law",
+    "topic": "thermo__laws",
+    "subject_id": "thermodynamics",
+    "has_formula": true,
+    "aliases": [
+      "entropy",
+      "second law",
+      "heat death"
+    ],
+    "chunk_ids": [
+      "e4dc6813",
+      "1d153fea",
+      "a5ac34af",
+      "41a1036d",
+      "e8dd5026"
+    ]
+  },
+  "thermo__boltzmann": {
+    "name": "Boltzmann Entropy",
+    "topic": "thermo__laws",
+    "subject_id": "thermodynamics",
+    "has_formula": true,
+    "aliases": [
+      "microstates",
+      "k log W",
+      "statistical entropy"
+    ],
+    "chunk_ids": [
+      "1d153fea"
+    ]
+  },
+  "thermo__carnot": {
+    "name": "Carnot Cycle and Efficiency",
+    "topic": "thermo__cycles",
+    "subject_id": "thermodynamics",
+    "has_formula": true,
+    "aliases": [
+      "heat engine",
+      "carnot efficiency",
+      "reversible cycle"
+    ],
+    "chunk_ids": [
+      "a5ac34af"
+    ]
+  },
+  "thermo__free_energy": {
+    "name": "Gibbs and Helmholtz Free Energy",
+    "topic": "thermo__potential",
+    "subject_id": "thermodynamics",
+    "has_formula": true,
+    "aliases": [
+      "gibbs free energy",
+      "helmholtz free energy",
+      "spontaneity"
+    ],
+    "chunk_ids": [
+      "41a1036d"
+    ]
+  },
+  "calc__limits": {
+    "name": "Limits and Continuity",
+    "topic": "calc__limits",
+    "subject_id": "calculus",
+    "has_formula": false,
+    "aliases": [
+      "limit",
+      "continuous",
+      "indeterminate form"
+    ],
+    "chunk_ids": [
+      "9ebd2489"
+    ]
+  },
+  "calc__derivative": {
+    "name": "Definition of the Derivative",
+    "topic": "calc__derivatives",
+    "subject_id": "calculus",
+    "has_formula": true,
+    "aliases": [
+      "difference quotient",
+      "instantaneous rate",
+      "tangent slope"
+    ],
+    "chunk_ids": [
+      "16ad1467"
+    ]
+  },
+  "calc__chain": {
+    "name": "Chain Rule",
+    "topic": "calc__derivatives",
+    "subject_id": "calculus",
+    "has_formula": true,
+    "aliases": [
+      "composite function",
+      "inner derivative",
+      "outside derivative"
+    ],
+    "chunk_ids": [
+      "68c9b762",
+      "f1bd19bc"
+    ]
+  },
+  "calc__optimization": {
+    "name": "Optimization",
+    "topic": "calc__applications",
+    "subject_id": "calculus",
+    "has_formula": false,
+    "aliases": [
+      "maximum",
+      "minimum",
+      "critical point",
+      "closed interval"
+    ],
+    "chunk_ids": [
+      "f1bd19bc"
+    ]
+  }
+}

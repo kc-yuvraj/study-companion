@@ -1,0 +1,74 @@
+{
+  "topics": [
+    {
+      "id": "thermo__laws",
+      "name": "Laws & Foundations",
+      "order": 1,
+      "subject_id": "thermodynamics"
+    },
+    {
+      "id": "thermo__cycles",
+      "name": "Cycles & Engines",
+      "order": 2,
+      "subject_id": "thermodynamics"
+    },
+    {
+      "id": "thermo__potential",
+      "name": "Free Energy & Potential",
+      "order": 3,
+      "subject_id": "thermodynamics"
+    },
+    {
+      "id": "calc__limits",
+      "name": "Limits & Continuity",
+      "order": 1,
+      "subject_id": "calculus"
+    },
+    {
+      "id": "calc__derivatives",
+      "name": "Derivatives",
+      "order": 2,
+      "subject_id": "calculus"
+    },
+    {
+      "id": "calc__applications",
+      "name": "Applications",
+      "order": 3,
+      "subject_id": "calculus"
+    }
+  ],
+  "edges": [
+    [
+      "thermo__energy",
+      "thermo__entropy"
+    ],
+    [
+      "thermo__entropy",
+      "thermo__boltzmann"
+    ],
+    [
+      "thermo__entropy",
+      "thermo__carnot"
+    ],
+    [
+      "thermo__entropy",
+      "thermo__free_energy"
+    ],
+    [
+      "calc__limits",
+      "calc__derivative"
+    ],
+    [
+      "calc__derivative",
+      "calc__chain"
+    ],
+    [
+      "calc__chain",
+      "calc__optimization"
+    ]
+  ],
+  "subject_ids": [
+    "thermodynamics",
+    "calculus"
+  ]
+}

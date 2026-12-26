@@ -29,6 +29,7 @@ def caption_image(
     source_title: str,
     location: dict,
     hint: str = "",
+    subject_id: str = "general",
 ) -> Optional[Chunk]:
     """Caption an image with the vision LLM.
     Returns a Chunk of type='figure', or None if the image has no educational content.
@@ -60,6 +61,7 @@ def caption_image(
         location=location,
         image_path=str(img_path.name),
         lang="en",
+        subject_id=subject_id,
     )
     return chunk
 

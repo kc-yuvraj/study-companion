@@ -42,7 +42,11 @@ def _split_text_into_chunks(text: str, max_words: int, overlap_words: int) -> li
     return chunks
 
 
-def ingest_pdf(path: str, kind: Literal["pdf", "slide"] = "pdf") -> list[Chunk]:
+def ingest_pdf(
+    path: str,
+    kind: Literal["pdf", "slide"] = "pdf",
+    subject_id: str = "general",
+) -> list[Chunk]:
     """Ingest a PDF file into a list of Chunk objects."""
     pdf_path = Path(path)
     if not pdf_path.exists():
@@ -114,6 +118,7 @@ def ingest_pdf(path: str, kind: Literal["pdf", "slide"] = "pdf") -> list[Chunk]:
                     source_title=source_title,
                     location=loc,
                     image_path=page_img_rel,
+                    subject_id=subject_id,
                 )
                 chunks.append(c)
         else:
@@ -130,6 +135,7 @@ def ingest_pdf(path: str, kind: Literal["pdf", "slide"] = "pdf") -> list[Chunk]:
                         source_title=source_title,
                         location=loc,
                         image_path=page_img_rel,
+                        subject_id=subject_id,
                     )
                     chunks.append(c)
 
@@ -150,6 +156,7 @@ def ingest_pdf(path: str, kind: Literal["pdf", "slide"] = "pdf") -> list[Chunk]:
                     source_title=source_title,
                     location=loc,
                     hint=hint,
+                    subject_id=subject_id,
                 )
                 if fig_chunk is not None:
                     chunks.append(fig_chunk)

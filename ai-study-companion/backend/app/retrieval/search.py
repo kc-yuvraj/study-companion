@@ -4,10 +4,11 @@ Hybrid retrieval (dense vector + BM25 keyword search) with reciprocal rank fusio
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
 import threading
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from typing import Optional
 
@@ -21,9 +22,10 @@ from qdrant_client.models import (
 from sentence_transformers import CrossEncoder
 
 from app.config import settings
-from app.llm import chat, embed_texts
+from app.llm import chat, embed_texts, llm_available
 from app.retrieval.index import COLLECTION_NAME, get_index
 from app.schemas import Chunk
+from app.subjects import normalize_subject_id
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +52,7 @@ class Hit:
 
 def rewrite_query(question: str, history: list[dict]) -> str:
     """Rewrite a follow-up user question as a standalone query using conversation history."""
-    if not history:
+    if not history or not llm_available("fast"):
         return question.strip()
 
     history_text = ""
@@ -79,8 +81,12 @@ def _apply_filters_to_chunk(
     topic: Optional[str] = None,
     concept_ids: Optional[list[str]] = None,
     source_types: Optional[list[str]] = None,
+    subject_id: Optional[str] = None,
 ) -> bool:
     """Check if chunk matches metadata filters."""
+    sid = normalize_subject_id(subject_id)
+    if sid and chunk.subject_id != sid:
+        return False
     if topic and chunk.topic != topic:
         return False
     if concept_ids and not any(cid in chunk.concept_ids for cid in concept_ids):
@@ -97,12 +103,14 @@ def retrieve(
     source_types: Optional[list[str]] = None,
     top_n: Optional[int] = None,
     mode: str = "hybrid_rerank",
+    subject_id: Optional[str] = None,
 ) -> list[Hit]:
     """Retrieve top chunks for a query using dense, BM25, hybrid (RRF), or hybrid + CrossEncoder rerank."""
     idx = get_index()
     if not idx.chunks:
         return []
 
+    sid = normalize_subject_id(subject_id)
     top_n = top_n if top_n is not None else settings.RERANK_TOP_N
 
     # 1. Dense retrieval (Qdrant)
@@ -110,6 +118,8 @@ def retrieve(
     if mode in ("dense", "hybrid", "hybrid_rerank"):
         q_vec = embed_texts([query])[0]
         qdrant_filters = []
+        if sid:
+            qdrant_filters.append(FieldCondition(key="subject_id", match=MatchValue(value=sid)))
         if topic:
             qdrant_filters.append(FieldCondition(key="topic", match=MatchValue(value=topic)))
         if concept_ids:
@@ -120,12 +130,13 @@ def retrieve(
         query_filter = Filter(must=qdrant_filters) if qdrant_filters else None
 
         try:
-            results = idx.client.search(
+            q_resp = idx.client.query_points(
                 collection_name=COLLECTION_NAME,
-                query_vector=q_vec.tolist(),
+                query=q_vec.tolist(),
                 query_filter=query_filter,
                 limit=settings.TOP_K_DENSE,
             )
+            results = q_resp.points
             for res in results:
                 if res.payload:
                     dense_hits.append(Chunk.model_validate(res.payload))
@@ -144,7 +155,7 @@ def retrieve(
                     break
                 cid = idx.chunk_ids[pos]
                 chunk = idx.get_chunk(cid)
-                if chunk and _apply_filters_to_chunk(chunk, topic, concept_ids, source_types):
+                if chunk and _apply_filters_to_chunk(chunk, topic, concept_ids, source_types, sid):
                     bm25_hits.append(chunk)
 
     # Fast return for pure dense or pure bm25
@@ -173,16 +184,19 @@ def retrieve(
 
     # 4. CrossEncoder reranker
     pairs = [(query, c.text) for c in candidates]
-    try:
-        reranker = _get_reranker()
-        raw_scores = reranker.predict(pairs)
-        scored_candidates = [
-            Hit(chunk=c, score=float(raw_scores[i])) for i, c in enumerate(candidates)
-        ]
-        scored_candidates.sort(key=lambda h: h.score, reverse=True)
-    except Exception as exc:
-        logger.warning("CrossEncoder rerank failed: %s. Using RRF ranking.", exc)
+    if not settings.USE_RERANKER:
         scored_candidates = [Hit(chunk=c, score=rrf_scores[c.id]) for c in candidates]
+    else:
+        try:
+            reranker = _get_reranker()
+            raw_scores = reranker.predict(pairs)
+            scored_candidates = [
+                Hit(chunk=c, score=float(raw_scores[i])) for i, c in enumerate(candidates)
+            ]
+            scored_candidates.sort(key=lambda h: h.score, reverse=True)
+        except Exception as exc:
+            logger.warning("CrossEncoder rerank failed: %s. Using RRF ranking.", exc)
+            scored_candidates = [Hit(chunk=c, score=rrf_scores[c.id]) for c in candidates]
 
     # 5. Diversity rule: max 2 chunks per page/slide, ensure figures in top 5 are preserved
     final_hits: list[Hit] = []

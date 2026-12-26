@@ -13,7 +13,7 @@ from pydantic import BaseModel
 
 from app import db
 from app.config import settings
-from app.llm import chat_json
+from app.llm import chat_json, llm_available
 from app.retrieval.answer import _open_url
 from app.retrieval.index import get_index
 from app.retrieval.search import retrieve
@@ -47,6 +47,9 @@ def build_report(quiz_id: str) -> Report:
     student_id = quiz["student_id"]
     attempts = db.get_attempts(quiz_id)
     index = get_index()
+    subject_id = (quiz.get("scope") or {}).get("subject_id")
+    scoped_concepts = index.get_concepts(subject_id) if subject_id else index.concepts
+    scoped_graph = index.get_graph(subject_id) if subject_id else index.graph
 
     from app.learner import profile as learner_profile
 
@@ -85,7 +88,7 @@ def build_report(quiz_id: str) -> Report:
 
     # Format by_topic
     by_topic: list[TopicScore] = []
-    topic_names = {t["id"]: t["name"] for t in index.graph.get("topics", [])}
+    topic_names = {t["id"]: t["name"] for t in scoped_graph.get("topics", [])}
     for tid, scores in topic_attempts.items():
         by_topic.append(
             TopicScore(
@@ -117,12 +120,12 @@ def build_report(quiz_id: str) -> Report:
 
     weak_concepts: list[WeakConcept] = []
     for cid in weak_concept_ids_sorted[:5]:
-        cdata = index.concepts.get(cid, {})
+        cdata = scoped_concepts.get(cid, {})
         cname = cdata.get("name", cid)
         ctopic = cdata.get("topic", "")
 
         # Find review citations: top 2 chunks retrieved for concept name
-        review_hits = retrieve(cname, concept_ids=[cid], top_n=2)
+        review_hits = retrieve(cname, concept_ids=[cid], top_n=2, subject_id=subject_id)
         review_cites: list[Citation] = []
         for idx_num, h in enumerate(review_hits, start=1):
             chunk = h.chunk
@@ -141,7 +144,7 @@ def build_report(quiz_id: str) -> Report:
             )
 
         weak_prereqs = learner_profile.weak_prerequisites(
-            student_id, cid, index.concepts, index.graph, threshold=0.4
+            student_id, cid, scoped_concepts, scoped_graph, threshold=0.4
         )
 
         weak_concepts.append(
@@ -172,14 +175,30 @@ def build_report(quiz_id: str) -> Report:
         'Return JSON: {"summary": "...", "next_steps": ["step 1", "step 2", "step 3"]}'
     )
 
-    try:
-        sum_out: _SummaryOut = chat_json(prompt, _SummaryOut, role="fast", temperature=0.2)
-        summary_text = sum_out.summary
-        next_steps = sum_out.next_steps
-    except Exception as exc:
-        logger.warning("Summary generation failed: %s", exc)
-        summary_text = f"Assessment completed with an overall score of {int(overall_score*100)}% across {n_att} questions."
-        next_steps = ["Review identified weak concepts", "Attempt targeted practice quiz"]
+    if llm_available("fast"):
+        try:
+            sum_out: _SummaryOut = chat_json(prompt, _SummaryOut, role="fast", temperature=0.2)
+            summary_text = sum_out.summary
+            next_steps = sum_out.next_steps
+        except Exception as exc:
+            logger.warning("Summary generation failed: %s", exc)
+            summary_text = f"Assessment completed with an overall score of {int(overall_score*100)}% across {n_att} questions."
+            next_steps = ["Review identified weak concepts", "Attempt targeted practice quiz"]
+    else:
+        if weak_concepts:
+            weak_names = ", ".join(wc.name for wc in weak_concepts[:2])
+            summary_text = (
+                f"You scored {int(overall_score * 100)}% across {n_att} questions. "
+                f"The clearest gaps are {weak_names}. These are a good place to start your next session."
+            )
+            next_steps = [
+                f"Review {weak_concepts[0].name} using the linked source pages",
+                "Do a short Teach It Back session for your weakest concept",
+                "Retake a practice quiz on the concepts you missed",
+            ]
+        else:
+            summary_text = f"Assessment completed with an overall score of {int(overall_score * 100)}% across {n_att} questions."
+            next_steps = ["Keep spacing your review with short retrieval quizzes"]
 
     report = Report(
         quiz_id=quiz_id,

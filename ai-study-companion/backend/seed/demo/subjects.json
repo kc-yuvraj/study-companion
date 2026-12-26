@@ -1,0 +1,20 @@
+[
+  {
+    "subject_id": "thermodynamics",
+    "name": "Thermodynamics",
+    "short_name": "Thermo",
+    "exam_offset_days": 5,
+    "priority": 1.0,
+    "daily_minutes": 55,
+    "color": "#1f6f54"
+  },
+  {
+    "subject_id": "calculus",
+    "name": "Calculus I",
+    "short_name": "Calculus",
+    "exam_offset_days": 9,
+    "priority": 0.8,
+    "daily_minutes": 35,
+    "color": "#c56a32"
+  }
+]

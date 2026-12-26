@@ -18,6 +18,7 @@ from pydantic import BaseModel
 from app.config import settings
 from app.llm import chat_json, embed_texts
 from app.schemas import Chunk
+from app.subjects import normalize_subject_id
 
 logger = logging.getLogger(__name__)
 
@@ -292,23 +293,37 @@ def _pass4_prerequisites(
 # Pass 5: Tag chunks & build output
 # ------------------------------------------------------------------ #
 
-def build_concepts(chunks: list[Chunk]) -> tuple[list[Chunk], dict, dict]:
-    """Build concepts, topics, and dependency graph from chunks."""
-    logger.info("Pass 1: Extracting concepts from %d chunks...", len(chunks))
+def _scoped_id(subject_id: str, local_id: str) -> str:
+    """Namespace concept/topic IDs by subject so equal names stay isolated."""
+    return f"{normalize_subject_id(subject_id)}__{local_id}"
+
+
+def _build_subject_concepts(
+    chunks: list[Chunk], subject_id: str
+) -> tuple[list[Chunk], dict, dict]:
+    """Run the concept pipeline for chunks belonging to one subject."""
+    # Reset tags when rebuilding so old subject-prefixed tags cannot leak in.
+    for c in chunks:
+        c.concept_ids = []
+        c.topic = None
+
+    logger.info(
+        "Extracting concepts for subject=%s from %d chunks...", subject_id, len(chunks)
+    )
     chunk_raw_map, raw_edges = _pass1_extract(chunks)
 
     all_raw_concepts = [c for c_list in chunk_raw_map.values() for c in c_list]
 
-    logger.info("Pass 2: Canonicalizing %d raw concepts...", len(all_raw_concepts))
+    logger.info("Canonicalizing %d raw concepts for subject=%s...", len(all_raw_concepts), subject_id)
     name_to_cid, canonical_concepts = _pass2_canonicalize(all_raw_concepts)
 
-    logger.info("Pass 3: Grouping %d concepts into topics...", len(canonical_concepts))
+    logger.info("Grouping %d concepts into topics for subject=%s...", len(canonical_concepts), subject_id)
     topics_list = _pass3_topics(canonical_concepts)
 
-    logger.info("Pass 4: Building prerequisite DAG...")
+    logger.info("Building prerequisite DAG for subject=%s...", subject_id)
     dag_edges = _pass4_prerequisites(raw_edges, name_to_cid, canonical_concepts, topics_list)
 
-    logger.info("Pass 5: Tagging chunks with concepts & topics...")
+    # Tag chunks with local IDs first; namespacing happens below.
     for idx, c in enumerate(chunks):
         extracted = chunk_raw_map.get(idx, [])
         assigned_cids = []
@@ -326,7 +341,7 @@ def build_concepts(chunks: list[Chunk]) -> tuple[list[Chunk], dict, dict]:
             for cid in assigned_cids:
                 canonical_concepts[cid]["chunk_ids"].append(c.id)
 
-    # Assign nearest concept to chunks with no assigned concept
+    # Assign nearest concept to chunks with no assigned concept.
     unassigned = [c for c in chunks if not c.concept_ids]
     if unassigned and canonical_concepts:
         concept_ids_ordered = list(canonical_concepts.keys())
@@ -343,30 +358,65 @@ def build_concepts(chunks: list[Chunk]) -> tuple[list[Chunk], dict, dict]:
                 c_obj.topic = canonical_concepts[best_cid]["topic"]
                 canonical_concepts[best_cid]["chunk_ids"].append(c_obj.id)
 
+    # Namespace concept/topic IDs, graph edges, and chunk tags by subject.
+    def sid(local_id: str | None) -> str | None:
+        return _scoped_id(subject_id, local_id) if local_id else None
+
+    scoped_concepts: dict[str, dict] = {}
+    for local_cid, cdata in canonical_concepts.items():
+        scoped_concepts[_scoped_id(subject_id, local_cid)] = {
+            **cdata,
+            "subject_id": subject_id,
+            "topic": sid(cdata.get("topic")),
+        }
+    scoped_topics = [
+        {**topic, "id": _scoped_id(subject_id, topic["id"]), "subject_id": subject_id}
+        for topic in topics_list
+    ]
+    scoped_edges = [[_scoped_id(subject_id, u), _scoped_id(subject_id, v)] for u, v in dag_edges]
+
+    for c in chunks:
+        c.concept_ids = [_scoped_id(subject_id, cid) for cid in c.concept_ids]
+        c.topic = sid(c.topic)
+
+    graph_dict = {"topics": scoped_topics, "edges": scoped_edges}
+    return chunks, scoped_concepts, graph_dict
+
+
+def build_concepts(chunks: list[Chunk]) -> tuple[list[Chunk], dict, dict]:
+    """Build subject-isolated concepts, topics, and dependency graphs from chunks."""
+    groups: dict[str, list[Chunk]] = {}
+    for c in chunks:
+        c.subject_id = normalize_subject_id(c.subject_id)
+        groups.setdefault(c.subject_id, []).append(c)
+
+    all_concepts: dict[str, dict] = {}
+    all_topics: list[dict] = []
+    all_edges: list[list[str]] = []
+
+    for subject_id, subject_chunks in groups.items():
+        _, subject_concepts, subject_graph = _build_subject_concepts(
+            subject_chunks, subject_id
+        )
+        all_concepts.update(subject_concepts)
+        all_topics.extend(subject_graph["topics"])
+        all_edges.extend(subject_graph["edges"])
+
+    # Preserve teaching order: topic order within each subject, subjects in input order.
     graph_dict = {
-        "topics": topics_list,
-        "edges": [[u, v] for u, v in dag_edges],
+        "topics": all_topics,
+        "edges": all_edges,
+        "subject_ids": list(groups.keys()),
     }
 
-    # Print summary
-    orphans = sum(1 for c in chunks if not c.topic)
-    top_concepts = sorted(
-        canonical_concepts.items(),
-        key=lambda item: len(item[1]["chunk_ids"]),
-        reverse=True,
-    )[:10]
-
     print("\n--- Concept & Graph Summary ---")
-    print(f"Total Canonical Concepts : {len(canonical_concepts)}")
-    print(f"Total Topics             : {len(topics_list)}")
-    print(f"Total Prerequisite Edges : {len(dag_edges)}")
-    print(f"Orphan Chunks (no topic) : {orphans} / {len(chunks)}")
-    print("Top Concepts by Chunk Count:")
-    for cid, data in top_concepts:
-        print(f"  - {data['name']} ({cid}): {len(data['chunk_ids'])} chunks")
+    print(f"Subjects                  : {len(groups)} ({', '.join(groups.keys())})")
+    print(f"Total Canonical Concepts  : {len(all_concepts)}")
+    print(f"Total Topics              : {len(all_topics)}")
+    print(f"Total Prerequisite Edges  : {len(all_edges)}")
     print("--------------------------------\n")
 
-    return chunks, canonical_concepts, graph_dict
+    return chunks, all_concepts, graph_dict
 
 
 if __name__ == "__main__":

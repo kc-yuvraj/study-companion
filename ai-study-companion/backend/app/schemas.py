@@ -8,7 +8,9 @@ from __future__ import annotations
 from datetime import date
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from app.subjects import normalize_subject_id
 
 
 # ---------- Knowledge base ----------
@@ -16,6 +18,7 @@ from pydantic import BaseModel, Field
 class Chunk(BaseModel):
     """A single text chunk with full origin metadata."""
     id: str                                   # 8-char hex (sha1-based, deterministic)
+    subject_id: str = "general"               # subject/course this chunk belongs to
     text: str                                 # shown to the LLM and the user
     type: Literal["pdf", "slide", "video", "figure"]
     source: str                               # file name, e.g. "lec3.mp4"
@@ -25,6 +28,11 @@ class Chunk(BaseModel):
     topic: Optional[str] = None               # topic id (slug)
     concept_ids: list[str] = []               # max 3
     lang: str = "en"
+
+    @field_validator("subject_id", mode="before")
+    @classmethod
+    def _normalize_subject_id(cls, value):
+        return normalize_subject_id(value)
 
 
 class Citation(BaseModel):
@@ -45,6 +53,7 @@ class ConceptRef(BaseModel):
     concept_id: str
     name: str
     topic: str
+    subject_id: Optional[str] = None
     mastery: Optional[float] = None           # effective mastery 0..1 (if student known)
 
 
@@ -60,14 +69,21 @@ class ChatRequest(BaseModel):
     """Request body for POST /chat."""
     student_id: str
     question: str
+    subject_id: Optional[str] = None          # None = search across all subjects
     history: list[Turn] = []
     topic_scope: Optional[str] = None         # restrict retrieval to a topic id
     allow_outside: bool = False               # if True and not covered, add a flagged outside answer
+
+    @field_validator("subject_id", mode="before")
+    @classmethod
+    def _normalize_subject_id(cls, value):
+        return normalize_subject_id(value)
 
 
 class QuestionPublic(BaseModel):
     """Question shape exposed to the frontend — never contains the answer."""
     id: str
+    subject_id: str = "general"
     type: Literal["mcq", "short", "numerical"]
     question: str
     options: Optional[list[dict]] = None      # [{"id":"A","text":"..."}] for mcq
@@ -76,6 +92,11 @@ class QuestionPublic(BaseModel):
     difficulty: int                           # 1 easy, 2 medium, 3 hard
     source_chunk_ids: list[str]
     unit: Optional[str] = None                # numerical only
+
+    @field_validator("subject_id", mode="before")
+    @classmethod
+    def _normalize_subject_id(cls, value):
+        return normalize_subject_id(value)
 
 
 class ChatResponse(BaseModel):
@@ -86,6 +107,7 @@ class ChatResponse(BaseModel):
     outside_note: Optional[str] = None        # only if allow_outside and not covered; clearly flagged
     concepts: list[ConceptRef] = []
     check_question: Optional[QuestionPublic] = None   # follow-up check question
+    check_quiz_id: Optional[str] = None               # quiz id needed to submit the check question
     debug: Optional[dict] = None              # {"top_score":..,"retrieved":[chunk ids]}
 
 
@@ -133,11 +155,17 @@ class QuizScope(BaseModel):
 class QuizCreate(BaseModel):
     """Request body for POST /quiz."""
     student_id: str
+    subject_id: Optional[str] = None          # scope quiz to one subject/course
     scope: QuizScope = Field(default_factory=QuizScope)
     n_questions: int = 10
     types: list[Literal["mcq", "short", "numerical"]] = ["mcq", "short", "numerical"]
     mode: Literal["practice", "exam", "diagnostic", "weakness"] = "practice"
     difficulty: Literal["adaptive", "easy", "medium", "hard"] = "adaptive"
+
+    @field_validator("subject_id", mode="before")
+    @classmethod
+    def _normalize_subject_id(cls, value):
+        return normalize_subject_id(value)
 
 
 class QuizOut(BaseModel):
@@ -260,6 +288,7 @@ class GraphNode(BaseModel):
 
 class GraphOut(BaseModel):
     """Response for GET /graph."""
+    subject_id: Optional[str] = None
     nodes: list[GraphNode]
     edges: list[tuple[str, str]]              # (prerequisite, concept)
     topics: list[dict]                        # [{"id":..,"name":..}]

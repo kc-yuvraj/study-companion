@@ -7,13 +7,13 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Optional
+from typing import Any, Optional
 
 from pydantic import BaseModel
 
 from app import db
 from app.config import settings
-from app.llm import chat, chat_json
+from app.llm import chat, chat_json, llm_available
 from app.retrieval.index import get_index
 from app.retrieval.search import Hit, retrieve, rewrite_query
 from app.schemas import (
@@ -76,27 +76,54 @@ def _open_url(chunk: Any) -> str:
     return f"/files/{src}"
 
 
+def _extractive_answer(question: str, hits: list[Hit]) -> str:
+    """Offline/demo answer: pick the most question-relevant sentences from top sources."""
+    import re as _re
+
+    stop = {
+        "what", "why", "how", "does", "do", "is", "are", "the", "a", "an", "of", "to",
+        "in", "on", "for", "and", "or", "with", "about", "explain", "mean", "means",
+        "can", "you", "tell", "me", "this", "that", "it", "be", "when", "which",
+    }
+    q_tokens = {t for t in _re.findall(r"[a-z0-9]+", question.lower()) if len(t) > 2 and t not in stop}
+    selected: list[str] = []
+    for idx, hit in enumerate(hits[:2], start=1):
+        sents = [s.strip() for s in _re.split(r"(?<=[.!?])\s+", hit.chunk.text.replace("\n", " ")) if len(s.strip()) > 25]
+        scored = []
+        for s in sents:
+            toks = set(_re.findall(r"[a-z0-9]+", s.lower()))
+            scored.append((len(toks & q_tokens), s))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        take = [s for score, s in scored[:1] if score > 0] or [s for _, s in scored[:1]]
+        if take:
+            selected.append(f"{take[0]} [{idx}]")
+    if not selected:
+        return "This is not covered in your uploaded material."
+    prefix = "From your course material: "
+    return prefix + " ".join(selected)
+
+
 def answer_question(req: ChatRequest) -> ChatResponse:
     """Execute complete grounded answering pipeline."""
     # 1. Query rewrite
     history_dicts = [t.model_dump() for t in req.history]
     query = rewrite_query(req.question, history_dicts)
 
-    # 2. Retrieve top chunks
-    hits = retrieve(query, topic=req.topic_scope, mode="hybrid_rerank")
+    # 2. Retrieve top chunks (subject-scoped when a subject is selected)
+    hits = retrieve(query, topic=req.topic_scope, mode="hybrid_rerank", subject_id=req.subject_id)
 
     # 3. Gate 1: Reranker score refusal threshold
     top_score = hits[0].score if hits else -99.0
     if not hits or top_score < settings.REFUSE_SCORE_THRESHOLD:
         outside_note = None
-        if req.allow_outside:
+        if req.allow_outside and llm_available("gen"):
             prompt = (
                 f"Question: {req.question}\n"
                 "Give a concise, direct, helpful educational answer in at most 120 words."
             )
             try:
                 raw_outside = chat([{"role": "user", "content": prompt}], role="gen", temperature=0.3)
-                outside_note = f"⚠️ Not from your course material: {raw_outside.strip()}"
+                outside_note = f"Not from your course material: {raw_outside.strip()}"
             except Exception as exc:
                 logger.warning("Outside LLM answer failed: %s", exc)
 
@@ -110,6 +137,8 @@ def answer_question(req: ChatRequest) -> ChatResponse:
 
     # 4. Learner context adaptation
     index = get_index()
+    scoped_concepts = index.get_concepts(req.subject_id) if req.subject_id else index.concepts
+    scoped_graph = index.get_graph(req.subject_id) if req.subject_id else index.graph
     candidate_cids = []
     for h in hits:
         for cid in h.chunk.concept_ids:
@@ -132,11 +161,11 @@ def answer_question(req: ChatRequest) -> ChatResponse:
     weak_prereqs_names = []
     if main_cid:
         weak_prereq_ids = learner_profile.weak_prerequisites(
-            req.student_id, main_cid, index.concepts, index.graph, threshold=0.4
+            req.student_id, main_cid, scoped_concepts, scoped_graph, threshold=0.4
         )
         for pid in weak_prereq_ids[:2]:
-            if pid in index.concepts:
-                weak_prereqs_names.append(index.concepts[pid]["name"])
+            if pid in scoped_concepts:
+                weak_prereqs_names.append(scoped_concepts[pid]["name"])
 
     weak_prereq_str = ", ".join(weak_prereqs_names) if weak_prereqs_names else "none"
 
@@ -158,28 +187,36 @@ def answer_question(req: ChatRequest) -> ChatResponse:
 
     user_prompt = f"Question: {req.question}\n\nSOURCES:\n{sources_text}"
 
-    try:
-        ans_obj: _AnswerOut = chat_json(
-            user_prompt, _AnswerOut, role="gen", system=system_prompt, temperature=0.3
-        )
-    except Exception as exc:
-        logger.warning("Answer LLM generation failed: %s", exc)
-        return ChatResponse(
-            answer="Could not generate answer from course material.",
-            citations=[],
-            covered=False,
-            debug={"top_score": top_score},
-        )
+    answer_mode = "live_llm"
+    if llm_available("gen"):
+        try:
+            ans_obj: _AnswerOut = chat_json(
+                user_prompt, _AnswerOut, role="gen", system=system_prompt, temperature=0.3
+            )
+            if not ans_obj.covered:
+                answer_mode = "refused"
+        except Exception as exc:
+            logger.warning("Answer LLM generation failed: %s", exc)
+            # If a provider is configured but temporarily failing, keep the app usable
+            # with a clearly-marked extractive fallback rather than returning nothing.
+            answer_mode = "extractive_fallback"
+            ans_obj = _AnswerOut(covered=True, answer=_extractive_answer(req.question, hits), used_sources=[1])
+    else:
+        answer_mode = "extractive_demo"
+        ans_obj = _AnswerOut(covered=True, answer=_extractive_answer(req.question, hits), used_sources=[1])
 
     if not ans_obj.covered:
         outside_note = None
-        if req.allow_outside:
-            prompt = (
-                f"Question: {req.question}\n"
-                "Give a concise, direct, helpful educational answer in at most 120 words."
-            )
-            raw_outside = chat([{"role": "user", "content": prompt}], role="gen", temperature=0.3)
-            outside_note = f"⚠️ Not from your course material: {raw_outside.strip()}"
+        if req.allow_outside and llm_available("gen"):
+            try:
+                prompt = (
+                    f"Question: {req.question}\n"
+                    "Give a concise, direct, helpful educational answer in at most 120 words."
+                )
+                raw_outside = chat([{"role": "user", "content": prompt}], role="gen", temperature=0.3)
+                outside_note = f"Not from your course material: {raw_outside.strip()}"
+            except Exception as exc:
+                logger.warning("Outside LLM answer failed: %s", exc)
 
         return ChatResponse(
             answer="This is not covered in your uploaded material.",
@@ -215,8 +252,13 @@ def answer_question(req: ChatRequest) -> ChatResponse:
             debug={"top_score": top_score, "citation_failure": True},
         )
 
-    # 7. Gate 2: Cross-model citation verification
-    if settings.VERIFY_CITATIONS and clean_sentences:
+    # 7. Gate 2: Cross-model citation verification (skipped for offline extractive answers)
+    if (
+        settings.VERIFY_CITATIONS
+        and clean_sentences
+        and answer_mode == "live_llm"
+        and llm_available("verify")
+    ):
         verify_prompt = (
             f"Given these numbered sources:\n{sources_text}\n"
             f"And this answer:\n{answer_text}\n\n"
@@ -268,12 +310,14 @@ def answer_question(req: ChatRequest) -> ChatResponse:
     # Concept references for UI
     concept_refs = []
     for cid in candidate_cids[:3]:
-        if cid in index.concepts:
+        if cid in scoped_concepts:
+            cdata = scoped_concepts[cid]
             concept_refs.append(
                 ConceptRef(
                     concept_id=cid,
-                    name=index.concepts[cid]["name"],
-                    topic=index.concepts[cid]["topic"] or "",
+                    name=cdata["name"],
+                    topic=cdata.get("topic") or "",
+                    subject_id=cdata.get("subject_id"),
                     mastery=mastery_map.get(cid),
                 )
             )
@@ -290,10 +334,12 @@ def answer_question(req: ChatRequest) -> ChatResponse:
 
             check_quiz_id = "qz_chk_" + secrets.token_hex(4)
             db.create_quiz(
-                check_quiz_id, req.student_id, "practice", {"concepts": [main_cid]}, [q_full.id]
+                check_quiz_id, req.student_id, "practice",
+                {"concepts": [main_cid], "subject_id": req.subject_id}, [q_full.id]
             )
             check_q = QuestionPublic(
                 id=q_full.id,
+                subject_id=q_full.subject_id,
                 type=q_full.type,
                 question=q_full.question,
                 options=q_full.options,
@@ -310,10 +356,12 @@ def answer_question(req: ChatRequest) -> ChatResponse:
         covered=True,
         concepts=concept_refs,
         check_question=check_q,
+        check_quiz_id=check_quiz_id,
         debug={
             "top_score": top_score,
             "retrieved": [h.chunk.id for h in hits],
             "check_quiz_id": check_quiz_id,
+            "answer_mode": answer_mode,
         },
     )
 

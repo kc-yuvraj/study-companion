@@ -16,28 +16,40 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     # ------------------------------------------------------------------ #
-    # LLM roles
+    # API providers (all OpenAI-compatible). Empty keys = offline demo mode.
+    # Primary: NVIDIA NIM. Optional fallback: OpenCode Go / another provider.
     # ------------------------------------------------------------------ #
-    GEN_BASE_URL: str = "https://api.openai.com/v1"
-    GEN_API_KEY: str = "sk-placeholder"
-    GEN_MODEL: str = "gpt-4o"
+    GEN_BASE_URL: str = "https://integrate.api.nvidia.com/v1"
+    GEN_API_KEY: str = ""
+    GEN_MODEL: str = ""
 
-    VERIFY_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
-    VERIFY_API_KEY: str = "placeholder"
-    VERIFY_MODEL: str = "gemini-2.0-flash"
+    VERIFY_BASE_URL: str = "https://integrate.api.nvidia.com/v1"
+    VERIFY_API_KEY: str = ""
+    VERIFY_MODEL: str = ""
 
-    VISION_BASE_URL: str = "https://api.openai.com/v1"
-    VISION_API_KEY: str = "sk-placeholder"
-    VISION_MODEL: str = "gpt-4o"
+    VISION_BASE_URL: str = "https://integrate.api.nvidia.com/v1"
+    VISION_API_KEY: str = ""
+    VISION_MODEL: str = ""
 
     FAST_MODEL: str = ""  # defaults to GEN_MODEL when empty
 
+    FALLBACK_BASE_URL: str = ""
+    FALLBACK_API_KEY: str = ""
+    FALLBACK_MODEL: str = ""
+
+    # Optional voice input provider. Browser Web Speech is the free fallback.
+    SARVAM_API_KEY: str = ""
+    SARVAM_STT_MODEL: str = "saaras:v3"
+
     # ------------------------------------------------------------------ #
-    # Embedding / reranker
+    # Embedding / reranker (small local models by default; CPU is reliable)
     # ------------------------------------------------------------------ #
-    EMBED_MODEL: str = "BAAI/bge-m3"
-    RERANK_MODEL: str = "BAAI/bge-reranker-v2-m3"
-    DEVICE: str = "auto"
+    EMBED_MODEL: str = "BAAI/bge-small-en-v1.5"
+    RERANK_MODEL: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    DEVICE: str = "cpu"
+    # Test/very-low-resource options; defaults use the real local models.
+    USE_HASH_EMBEDDINGS: bool = False
+    USE_RERANKER: bool = True
 
     # ------------------------------------------------------------------ #
     # Chunking
@@ -171,9 +183,52 @@ class Settings(BaseSettings):
         p.mkdir(parents=True, exist_ok=True)
         return p
 
+    @staticmethod
+    def _key_present(value: str | None) -> bool:
+        key = (value or "").strip()
+        return bool(key) and not key.lower().startswith(("sk-placeholder", "placeholder", "your-"))
+
+    @property
+    def gen_ready(self) -> bool:
+        return self._key_present(self.GEN_API_KEY) and bool(self.GEN_MODEL.strip())
+
+    @property
+    def verify_ready(self) -> bool:
+        return self._key_present(self.VERIFY_API_KEY) and bool(self.VERIFY_MODEL.strip())
+
+    @property
+    def vision_ready(self) -> bool:
+        return self._key_present(self.VISION_API_KEY) and bool(self.VISION_MODEL.strip())
+
+    @property
+    def fallback_ready(self) -> bool:
+        return self._key_present(self.FALLBACK_API_KEY) and bool(self.FALLBACK_MODEL.strip()) and bool(self.FALLBACK_BASE_URL.strip())
+
+    @property
+    def llm_ready(self) -> bool:
+        return self.gen_ready or self.fallback_ready
+
+    @property
+    def sarvam_ready(self) -> bool:
+        return self._key_present(self.SARVAM_API_KEY)
+
+    @property
+    def backend_dir(self) -> Path:
+        return Path(__file__).resolve().parents[1]
+
+    @property
+    def seed_dir(self) -> Path:
+        return self.backend_dir / "seed" / "demo"
+
+    @property
+    def frontend_dist(self) -> Path:
+        return self.backend_dir.parent / "frontend" / "dist"
+
     @property
     def fast_model(self) -> str:
-        return self.FAST_MODEL if self.FAST_MODEL else self.GEN_MODEL
+        if not self.FAST_MODEL.strip():
+            return self.GEN_MODEL
+        return self.FAST_MODEL
 
     @property
     def bkt_guess(self) -> dict[str, float]:

@@ -11,13 +11,15 @@ from __future__ import annotations
 
 import logging
 import re
+from functools import lru_cache
 from typing import Optional
 
 from pydantic import BaseModel
 
 from app.config import settings
-from app.llm import chat_json
+from app.llm import chat_json, llm_available
 from app.schemas import QuestionFull
+from app.services.text_match import rubric_point_present
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +108,112 @@ def _parse_float(raw: str) -> Optional[float]:
     return None
 
 
+def _extract_value_and_unit(raw: str) -> tuple[Optional[float], str]:
+    """Split a numerical answer into a numeric value and a trailing/leading unit."""
+    text = raw.strip().replace("−", "-").replace("–", "-").replace("×", "x")
+    if not text:
+        return None, ""
+    m = _SCI_UNICODE.search(text) or _SCI_CROSS.search(text)
+    if m:
+        value = float(m.group(1)) * (10 ** float(m.group(2)))
+    else:
+        m = re.search(r"[+-]?\d[\d,]*(?:\.\d+)?(?:[eE][+-]?\d+)?", text)
+        if not m:
+            return None, ""
+        try:
+            value = float(m.group(0).replace(",", ""))
+        except ValueError:
+            return None, ""
+    unit = (text[:m.start()] + " " + text[m.end():]).strip()
+    unit = re.sub(r"^[=:,\s]+|[=:,\s]+$", "", unit)
+    unit = unit.strip("()[]{}")
+    return value, unit
+
+
+@lru_cache(maxsize=1)
+def _ureg():
+    """Pint unit registry. Returns None if pint is unavailable."""
+    try:
+        import pint
+        return pint.UnitRegistry()
+    except Exception:
+        return None
+
+
+def _quantity(value: float, unit: str):
+    ureg = _ureg()
+    if ureg is None or not unit:
+        return None
+    try:
+        # Common aliases that pint does not always parse from plain text.
+        aliases = {
+            "%": "percent", "percent": "percent", "percentage": "percent",
+            "°c": "degC", "celsius": "degC", "℃": "degC",
+            "kelvin": "K", "joules": "J", "joule": "J", "j": "J",
+            "j/k": "J/K", "j/mol": "J/mol", "j/(mol k)": "J/(mol*K)",
+            "j/(mol·k)": "J/(mol*K)", "j mol-1 k-1": "J/(mol*K)",
+        }
+        cleaned = re.sub(r"\s+", " ", unit).strip()
+        # Normalize "J / (mol K)" -> "J/(mol*K)" only for comparison; pint handles most others.
+        cleaned = aliases.get(cleaned.lower(), cleaned)
+        if "/" in cleaned and "(" not in cleaned:
+            left, right = cleaned.split("/", 1)
+            right_parts = right.split()
+            if len(right_parts) > 1:
+                cleaned = f"{left}/({'*'.join(right_parts)})"
+        return ureg.Quantity(value, cleaned)
+    except Exception:
+        return None
+
+
+def _grade_numerical(q: QuestionFull, raw: str) -> tuple[float, bool, Optional[str]]:
+    student_val, unit_text = _extract_value_and_unit(raw)
+    if student_val is None:
+        return 0.0, False, "Could not find a number. Enter the value and unit, e.g. 400 J."
+    key_val = _parse_float(q.answer)
+    if key_val is None:
+        logger.warning("grade_answer: unparseable key answer %r for question %s", q.answer, q.id)
+        return 0.0, False, None
+    expected_unit = (q.unit or "").strip()
+
+    # Legacy/unitless questions: old tolerance behavior.
+    if not expected_unit:
+        tol = max(q.tolerance * abs(key_val), 1e-6)
+        correct = abs(student_val - key_val) <= tol
+        return (1.0 if correct else 0.0), correct, None
+
+    if not unit_text:
+        return 0.5, False, f"Unit missing. Include the unit with your answer (expected {expected_unit})."
+
+    student_q = _quantity(student_val, unit_text)
+    key_q = _quantity(key_val, expected_unit)
+    if student_q is None:
+        return 0.5, False, f"Unrecognized unit '{unit_text}'. Expected a unit compatible with {expected_unit}."
+    if key_q is None:
+        # Key unit cannot be parsed — fall back to numeric comparison plus simple text check.
+        same_unit = unit_text.lower().strip() == expected_unit.lower().strip()
+        if not same_unit:
+            return 0.5, False, f"Unit should be {expected_unit}."
+        tol = max(q.tolerance * abs(key_val), 1e-6)
+        correct = abs(student_val - key_val) <= tol
+        return (1.0 if correct else 0.0), correct, None
+
+    try:
+        if not student_q.is_compatible_with(key_q):
+            return 0.5, False, f"Unit mismatch. Expected a unit compatible with {expected_unit}."
+        converted = float(student_q.to(key_q.units).magnitude)
+    except Exception:
+        return 0.5, False, f"Unit mismatch. Expected a unit compatible with {expected_unit}."
+
+    tol = max(q.tolerance * abs(float(key_q.magnitude)), 1e-6)
+    correct = abs(converted - float(key_q.magnitude)) <= tol
+    if correct:
+        return 1.0, True, None
+    if abs(student_val - key_val) <= max(q.tolerance * abs(key_val), 1e-6):
+        return 0.0, False, f"Check the unit conversion; the value does not match {expected_unit}."
+    return 0.0, False, f"Numerical value is off. Recheck the calculation and unit ({expected_unit})."
+
+
 # ------------------------------------------------------------------ #
 # Public API
 # ------------------------------------------------------------------ #
@@ -151,22 +259,7 @@ def grade_answer(
     # Numerical
     # ---------------------------------------------------------------- #
     if qtype == "numerical":
-        student_val = _parse_float(answer)
-        if student_val is None:
-            logger.debug("grade_answer: could not parse float from %r", answer)
-            return 0.0, False, None
-
-        key_val = _parse_float(q.answer)
-        if key_val is None:
-            logger.warning(
-                "grade_answer: unparseable key answer %r for question %s",
-                q.answer, q.id,
-            )
-            return 0.0, False, None
-
-        tol = max(q.tolerance * abs(key_val), 1e-6)
-        correct = abs(student_val - key_val) <= tol
-        return (1.0 if correct else 0.0), correct, None
+        return _grade_numerical(q, answer)
 
     # ---------------------------------------------------------------- #
     # Short answer
@@ -181,6 +274,13 @@ def grade_answer(
         if not rubric:
             # No rubric defined -- treat the reference answer itself as one rubric point
             rubric = [q.answer]
+
+        if not llm_available("fast"):
+            present = [1 if rubric_point_present(answer, pt) else 0 for pt in rubric]
+            score = sum(present) / len(rubric) if rubric else 0.0
+            missing = [pt for pt, ok in zip(rubric, present) if not ok]
+            misconception = ("Missing key idea(s): " + "; ".join(missing[:2])) if missing else None
+            return score, score >= 0.6, misconception
 
         rubric_text = "\n".join(f"  {i + 1}. {pt}" for i, pt in enumerate(rubric))
         n = len(rubric)

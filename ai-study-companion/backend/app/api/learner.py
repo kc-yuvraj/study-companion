@@ -52,37 +52,48 @@ async def get_student(student_id: str) -> StudentOut:
 
 
 @router.get("/learner/{student_id}/mastery", response_model=MasteryOut)
-async def get_mastery(student_id: str) -> MasteryOut:
+async def get_mastery(student_id: str, subject_id: str | None = Query(default=None)) -> MasteryOut:
     """Return per-topic / per-concept mastery for the dashboard."""
     if db.get_student(student_id) is None:
         raise HTTPException(status_code=404, detail=f"Student {student_id} not found.")
     index = get_index()
-    return learner_profile.get_mastery_out(student_id, index.concepts, index.graph)
+    concepts = index.get_concepts(subject_id) if subject_id else index.concepts
+    graph = index.get_graph(subject_id) if subject_id else index.graph
+    return learner_profile.get_mastery_out(student_id, concepts, graph)
 
 
 @router.get("/learner/{student_id}/schedule", response_model=ScheduleOut)
-async def get_schedule(student_id: str) -> ScheduleOut:
+async def get_schedule(student_id: str, subject_id: str | None = Query(default=None)) -> ScheduleOut:
     """Return a personalized study schedule based on weak topics and forgetting curve."""
     if db.get_student(student_id) is None:
         raise HTTPException(status_code=404, detail=f"Student {student_id} not found.")
     index = get_index()
-    return make_schedule(student_id, index.concepts, index.graph)
+    concepts = index.get_concepts(subject_id) if subject_id else index.concepts
+    graph = index.get_graph(subject_id) if subject_id else index.graph
+    return make_schedule(student_id, concepts, graph, subject_id=subject_id)
 
 
 @router.get("/learner/{student_id}/flashcards", response_model=list[Flashcard])
-async def get_flashcards(student_id: str, n: int = Query(default=10, ge=1, le=50)) -> list[Flashcard]:
+async def get_flashcards(
+    student_id: str,
+    n: int = Query(default=10, ge=1, le=50),
+    subject_id: str | None = Query(default=None),
+) -> list[Flashcard]:
     """Return flashcards for the student's weakest concepts."""
     if db.get_student(student_id) is None:
         raise HTTPException(status_code=404, detail=f"Student {student_id} not found.")
-    return make_flashcards(student_id, n=n)
+    return make_flashcards(student_id, n=n, subject_id=subject_id)
 
 
 @router.get("/graph", response_model=GraphOut)
-async def get_graph(student_id: str | None = Query(default=None)) -> GraphOut:
+async def get_graph(
+    student_id: str | None = Query(default=None),
+    subject_id: str | None = Query(default=None),
+) -> GraphOut:
     """Return the concept dependency graph. If student_id given, adds mastery colors."""
     index = get_index()
-    graph = index.graph
-    concepts = index.concepts
+    graph = index.get_graph(subject_id) if subject_id else index.graph
+    concepts = index.get_concepts(subject_id) if subject_id else index.concepts
 
     masteries: dict[str, float] = {}
     if student_id:
@@ -101,19 +112,26 @@ async def get_graph(student_id: str | None = Query(default=None)) -> GraphOut:
     edges = [(e[0], e[1]) for e in graph.get("edges", [])]
     topics = graph.get("topics", [])
 
-    return GraphOut(nodes=nodes, edges=edges, topics=topics)
+    return GraphOut(subject_id=subject_id, nodes=nodes, edges=edges, topics=topics)
 
 
 @router.get("/topics")
-async def get_topics() -> list[dict]:
-    """Return all course topics for scope pickers."""
+async def get_topics(subject_id: str | None = Query(default=None)) -> list[dict]:
+    """Return course topics for scope pickers."""
     index = get_index()
-    topics = index.graph.get("topics", [])
+    graph = index.get_graph(subject_id) if subject_id else index.graph
+    concepts = index.get_concepts(subject_id) if subject_id else index.concepts
+    topics = graph.get("topics", [])
     result = []
     for t in topics:
         tid = t["id"]
         n_concepts = sum(
-            1 for c in index.concepts.values() if c.get("topic") == tid
+            1 for c in concepts.values() if c.get("topic") == tid
         )
-        result.append({"id": tid, "name": t["name"], "n_concepts": n_concepts})
+        result.append({
+            "id": tid,
+            "name": t["name"],
+            "n_concepts": n_concepts,
+            "subject_id": t.get("subject_id"),
+        })
     return result

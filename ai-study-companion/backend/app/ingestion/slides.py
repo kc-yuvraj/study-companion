@@ -34,7 +34,7 @@ def _extract_pptx_notes(pptx_path: Path) -> dict[int, str]:
     return notes_per_slide
 
 
-def _extract_pptx_text_fallback(pptx_path: Path) -> list[Chunk]:
+def _extract_pptx_text_fallback(pptx_path: Path, subject_id: str = "general") -> list[Chunk]:
     """Fallback text-only extractor when LibreOffice conversion is unavailable."""
     chunks: list[Chunk] = []
     try:
@@ -59,6 +59,7 @@ def _extract_pptx_text_fallback(pptx_path: Path) -> list[Chunk]:
                     source=pptx_path.name,
                     source_title=source_title,
                     location={"slide": idx},
+                    subject_id=subject_id,
                 )
                 chunks.append(chunk)
     except Exception as exc:
@@ -66,7 +67,7 @@ def _extract_pptx_text_fallback(pptx_path: Path) -> list[Chunk]:
     return chunks
 
 
-def ingest_slides(path: str) -> list[Chunk]:
+def ingest_slides(path: str, subject_id: str = "general") -> list[Chunk]:
     """Ingest a slide deck (.pdf or .pptx) into Chunk objects."""
     file_path = Path(path)
     if not file_path.exists():
@@ -75,7 +76,7 @@ def ingest_slides(path: str) -> list[Chunk]:
     ext = file_path.suffix.lower()
 
     if ext == ".pdf":
-        return ingest_pdf(str(file_path), kind="slide")
+        return ingest_pdf(str(file_path), kind="slide", subject_id=subject_id)
 
     if ext == ".pptx":
         # Extract speaker notes first
@@ -89,7 +90,7 @@ def ingest_slides(path: str) -> list[Chunk]:
                 subprocess.run(cmd, check=True, timeout=120, capture_output=True)
                 converted_pdf = tmp_pdf_dir / f"{file_path.stem}.pdf"
                 if converted_pdf.exists():
-                    chunks = ingest_pdf(str(converted_pdf), kind="slide")
+                    chunks = ingest_pdf(str(converted_pdf), kind="slide", subject_id=subject_id)
                     # Update source name and append speaker notes
                     for c in chunks:
                         c.source = file_path.name
@@ -103,7 +104,7 @@ def ingest_slides(path: str) -> list[Chunk]:
                 )
 
         # Fallback to python-pptx text extraction
-        return _extract_pptx_text_fallback(file_path)
+        return _extract_pptx_text_fallback(file_path, subject_id=subject_id)
 
     raise ValueError(f"Unsupported slide extension: {ext}")
 

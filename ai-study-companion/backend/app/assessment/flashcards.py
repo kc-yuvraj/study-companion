@@ -11,11 +11,12 @@ from pydantic import BaseModel
 
 from app import db
 from app.config import settings
-from app.llm import chat_json
+from app.llm import chat_json, llm_available
 from app.retrieval.answer import _open_url
 from app.retrieval.index import get_index
 from app.retrieval.search import retrieve
 from app.schemas import Citation, Flashcard
+from app.services.lessons import citations_for_concept, first_sentences, get_lesson
 
 logger = logging.getLogger(__name__)
 
@@ -27,14 +28,14 @@ class _FlashOut(BaseModel):
     back: str
 
 
-def make_flashcards(student_id: str, n: int = 10) -> list[Flashcard]:
+def make_flashcards(student_id: str, n: int = 10, subject_id: str | None = None) -> list[Flashcard]:
     """Generate source-grounded revision flashcards for weakest concepts."""
-    cache_key = f"{student_id}_{n}"
+    cache_key = f"{student_id}_{n}_{subject_id or 'all'}"
     if cache_key in _flashcard_cache:
         return _flashcard_cache[cache_key]
 
     index = get_index()
-    concepts = index.concepts
+    concepts = index.get_concepts(subject_id) if subject_id else index.concepts
     if not concepts:
         return []
 
@@ -51,42 +52,33 @@ def make_flashcards(student_id: str, n: int = 10) -> list[Flashcard]:
     for cid in weakest_cids:
         cdata = concepts[cid]
         cname = cdata["name"]
+        lesson = get_lesson(cid) or {}
 
         # Retrieve top chunk
-        hits = retrieve(cname, concept_ids=[cid], top_n=1)
-        if not hits:
+        hits = retrieve(cname, concept_ids=[cid], top_n=1, subject_id=subject_id)
+        cites = citations_for_concept(index, cid, n_max=1)
+        if not hits or not cites:
             continue
-
         chunk = hits[0].chunk
-        prompt = (
-            f'Create a high-yield study flashcard for the concept "{cname}" based strictly on this source:\n'
-            f"{chunk.text}\n\n"
-            'Return JSON: {"front": "Concise conceptual question or prompt", "back": "Direct, clear answer"}'
-        )
+        cite = cites[0]
 
-        try:
-            res: _FlashOut = chat_json(prompt, _FlashOut, role="gen", temperature=0.2)
-            cite = Citation(
-                n=1,
-                chunk_id=chunk.id,
-                source=chunk.source,
-                source_title=chunk.source_title,
-                type=chunk.type,
-                location=chunk.location,
-                snippet=chunk.text[:220],
-                open_url=_open_url(chunk),
-                image_url=f"/media/{chunk.image_path}" if chunk.image_path else None,
+        if llm_available("gen") and lesson.get("summary"):
+            prompt = (
+                f'Create a high-yield study flashcard for the concept "{cname}" based strictly on this source:\n'
+                f"{chunk.text}\n\n"
+                'Return JSON: {"front": "Concise conceptual question or prompt", "back": "Direct, clear answer"}'
             )
-            flashcards.append(
-                Flashcard(
-                    front=res.front,
-                    back=res.back,
-                    concept_id=cid,
-                    citation=cite,
-                )
-            )
-        except Exception as exc:
-            logger.warning("Flashcard generation failed for %s: %s", cid, exc)
+            try:
+                res: _FlashOut = chat_json(prompt, _FlashOut, role="gen", temperature=0.2)
+                flashcards.append(Flashcard(front=res.front, back=res.back, concept_id=cid, citation=cite))
+                continue
+            except Exception as exc:
+                logger.warning("Flashcard generation failed for %s: %s", cid, exc)
+
+        # Offline/demo fallback: use the authored lesson summary and top source snippet.
+        front = f"Explain: {cname}. What is the key idea?"
+        back = lesson.get("summary") or first_sentences(chunk.text, max_sentences=2)
+        flashcards.append(Flashcard(front=front, back=back, concept_id=cid, citation=cite))
 
     _flashcard_cache[cache_key] = flashcards
     return flashcards

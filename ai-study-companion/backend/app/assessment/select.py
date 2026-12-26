@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 def _to_public(q: QuestionFull) -> QuestionPublic:
     return QuestionPublic(
         id=q.id,
+        subject_id=q.subject_id,
         type=q.type,
         question=q.question,
         options=q.options,
@@ -54,13 +55,15 @@ def _resolve_candidate_concepts(scope: Any, concepts: dict[str, Any], graph: dic
 
 def build_quiz(req: QuizCreate) -> QuizOut:
     """Build a personalized or standard quiz based on scope, mode, and student mastery."""
+    from app.llm import llm_available
+
     index = get_index()
-    concepts = index.concepts
-    graph = index.graph
+    concepts = index.get_concepts(req.subject_id) if req.subject_id else index.concepts
+    graph = index.get_graph(req.subject_id) if req.subject_id else index.graph
 
     candidate_cids = _resolve_candidate_concepts(req.scope, concepts, graph)
     if not candidate_cids:
-        # Fallback to all concepts if none resolved
+        # Fallback only inside the selected subject when one was requested.
         candidate_cids = list(concepts.keys())
 
     from app.learner import profile as learner_profile
@@ -90,6 +93,7 @@ def build_quiz(req: QuizCreate) -> QuizOut:
                 difficulty=2,
                 exclude_clusters=seen_clusters | picked_clusters,
                 limit=3,
+                subject_id=req.subject_id,
             )
             if q_candidates:
                 chosen = q_candidates[0]
@@ -106,6 +110,7 @@ def build_quiz(req: QuizCreate) -> QuizOut:
                     difficulty=2,
                     exclude_clusters=seen_clusters | picked_clusters,
                     limit=3,
+                    subject_id=req.subject_id,
                 )
                 if q2_candidates:
                     chosen2 = q2_candidates[0]
@@ -166,6 +171,7 @@ def build_quiz(req: QuizCreate) -> QuizOut:
                 difficulty=target_diff,
                 exclude_clusters=seen_clusters | picked_clusters,
                 limit=5,
+                subject_id=req.subject_id,
             )
 
             # Try adjacent difficulties if none found
@@ -177,12 +183,13 @@ def build_quiz(req: QuizCreate) -> QuizOut:
                         difficulty=adj_diff,
                         exclude_clusters=seen_clusters | picked_clusters,
                         limit=3,
+                        subject_id=req.subject_id,
                     )
                     if q_list:
                         break
 
-            # Fallback: Live generation (max 3 per quiz)
-            if not q_list and live_gen_count < 3:
+            # Fallback: Live generation (max 3 per quiz) only when a model is configured
+            if not q_list and live_gen_count < 3 and llm_available("gen"):
                 try:
                     from app.assessment.generate import generate_questions
                     from app.assessment.verify import verify_question
@@ -226,7 +233,7 @@ def build_quiz(req: QuizCreate) -> QuizOut:
         quiz_id=quiz_id,
         student_id=req.student_id,
         mode=req.mode,
-        scope=req.scope.model_dump(),
+        scope={**req.scope.model_dump(), "subject_id": req.subject_id},
         question_ids=[q.id for q in picked_questions],
     )
 
@@ -244,6 +251,7 @@ def pick_one(student_id: str, concept_id: str) -> Optional[QuestionFull]:
         concepts=[concept_id],
         exclude_clusters=seen_clusters,
         limit=5,
+        subject_id=(get_index().concepts.get(concept_id, {}) or {}).get("subject_id"),
     )
     return random.choice(candidates) if candidates else None
 

@@ -14,6 +14,7 @@ from typing import Literal, Optional
 import fitz  # PyMuPDF
 
 from app.schemas import Chunk
+from app.subjects import normalize_subject_id
 
 logger = logging.getLogger(__name__)
 
@@ -26,14 +27,17 @@ def new_chunk(
     location: dict,
     image_path: Optional[str] = None,
     lang: str = "en",
+    subject_id: str = "general",
 ) -> Chunk:
     """Create a Chunk with a deterministic 8-char hex id.
-    id = first 8 chars of sha1(source + json(location) + text[:50])
+    id = first 8 chars of sha1(subject_id + source + json(location) + text[:50])
     """
-    raw = source + json.dumps(location, sort_keys=True) + text[:50]
+    subject_id = normalize_subject_id(subject_id)
+    raw = subject_id + source + json.dumps(location, sort_keys=True) + text[:50]
     chunk_id = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
     return Chunk(
         id=chunk_id,
+        subject_id=subject_id,
         text=text,
         type=type,
         source=source,

@@ -27,6 +27,7 @@ from app.config import settings
 from app.ingestion.common import load_chunks
 from app.llm import embed_texts
 from app.schemas import Chunk
+from app.subjects import normalize_subject_id
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +64,7 @@ def build_index(chunks: list[Chunk]) -> None:
 
     client.create_collection(
         collection_name=COLLECTION_NAME,
-        vectors_config=VectorParams(size=1024, distance=Distance.COSINE),
+        vectors_config=VectorParams(size=int(vectors.shape[1]), distance=Distance.COSINE),
     )
 
     points = [
@@ -81,6 +82,11 @@ def build_index(chunks: list[Chunk]) -> None:
     client.create_payload_index(
         collection_name=COLLECTION_NAME,
         field_name="concept_ids",
+        field_schema=PayloadSchemaType.KEYWORD,
+    )
+    client.create_payload_index(
+        collection_name=COLLECTION_NAME,
+        field_name="subject_id",
         field_schema=PayloadSchemaType.KEYWORD,
     )
 
@@ -159,9 +165,80 @@ class Index:
     def get_chunk(self, chunk_id: str) -> Optional[Chunk]:
         return self.by_id.get(chunk_id)
 
+    def get_subjects(self) -> list[dict]:
+        """Return available subjects with chunk/concept counts."""
+        chunk_counts: dict[str, int] = {}
+        for c in self.chunks:
+            chunk_counts[c.subject_id] = chunk_counts.get(c.subject_id, 0) + 1
+        subjects = sorted(set(chunk_counts) | set(self.graph.get("subject_ids", [])))
+        out = []
+        for sid in subjects:
+            out.append({
+                "subject_id": sid,
+                "n_chunks": chunk_counts.get(sid, 0),
+                "n_concepts": len(self.get_concepts(sid)),
+            })
+        return out
+
+    def get_concepts(self, subject_id: Optional[str] = None) -> dict[str, Any]:
+        """Return concepts for one subject, or all concepts if subject_id is None."""
+        if subject_id is None:
+            return self.concepts
+        sid = normalize_subject_id(subject_id)
+        inferred = {
+            cid for c in self.chunks if c.subject_id == sid for cid in c.concept_ids
+        }
+        out: dict[str, Any] = {}
+        for cid, cdata in self.concepts.items():
+            c_subject = cdata.get("subject_id")
+            if c_subject == sid or (not c_subject and cid in inferred):
+                out[cid] = cdata
+        return out
+
+    def get_graph(self, subject_id: Optional[str] = None) -> dict[str, Any]:
+        """Return the prerequisite graph scoped to one subject."""
+        if subject_id is None:
+            return self.graph
+        sid = normalize_subject_id(subject_id)
+        concepts = self.get_concepts(sid)
+        allowed = set(concepts)
+        topics = []
+        for topic in self.graph.get("topics", []):
+            t_subject = topic.get("subject_id")
+            if t_subject == sid or (
+                not t_subject
+                and any(cdata.get("topic") == topic.get("id") for cdata in concepts.values())
+            ):
+                topics.append(topic)
+        # Ensure every concept topic is represented even for legacy graphs.
+        seen = {t.get("id") for t in topics}
+        for cdata in concepts.values():
+            tid = cdata.get("topic")
+            if tid and tid not in seen:
+                label = tid.split("__", 1)[-1].replace("_", " ").title()
+                topics.append({"id": tid, "name": label, "subject_id": sid})
+                seen.add(tid)
+        edges = [
+            [u, v]
+            for u, v in self.graph.get("edges", [])
+            if u in allowed and v in allowed
+        ]
+        return {"subject_id": sid, "topics": topics, "edges": edges}
+
+    def has_subject(self, subject_id: str) -> bool:
+        sid = normalize_subject_id(subject_id)
+        return any(c.subject_id == sid for c in self.chunks) or bool(self.get_concepts(sid))
+
 
 _index_instance: Optional[Index] = None
 _index_lock = threading.Lock()
+
+
+def reset_index() -> None:
+    """Drop the in-memory index singleton (used after rebuilding data or in tests)."""
+    global _index_instance
+    with _index_lock:
+        _index_instance = None
 
 
 def get_index() -> Index:

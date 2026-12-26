@@ -36,10 +36,12 @@ class Settings(BaseSettings):
     FALLBACK_BASE_URL: str = ""
     FALLBACK_API_KEY: str = ""
     FALLBACK_MODEL: str = ""
+    # OpenCode Go expects a stable x-opencode-session header on chat requests.
+    OPENCODE_SESSION_ID: str = "study-companion-session"
 
     # Optional voice input provider. Browser Web Speech is the free fallback.
     SARVAM_API_KEY: str = ""
-    SARVAM_STT_MODEL: str = "saaras:v3"
+    SARVAM_STT_MODEL: str = "saaras:v4"
 
     # ------------------------------------------------------------------ #
     # Embedding / reranker (small local models by default; CPU is reliable)

@@ -164,9 +164,16 @@ def llm_available(role: str = "gen") -> bool:
 
 def _get_client(base_url: str, api_key: str) -> OpenAI:
     key = f"{base_url}:{api_key}"
+    default_headers: dict[str, str] = {"User-Agent": "study-companion/1.0"}
+    if "opencode.ai" in base_url:
+        # OpenCode Go asks clients to identify themselves and send a stable session id.
+        default_headers["x-opencode-session"] = settings.OPENCODE_SESSION_ID.strip() or "study-companion-session"
     with _clients_lock:
         if key not in _clients:
-            _clients[key] = OpenAI(base_url=base_url, api_key=api_key, timeout=90.0, max_retries=0)
+            _clients[key] = OpenAI(
+                base_url=base_url, api_key=api_key, timeout=90.0, max_retries=0,
+                default_headers=default_headers,
+            )
     return _clients[key]
 
 

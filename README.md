@@ -101,8 +101,8 @@ Fill the keys/models you have:
   - Use a strong instruct model for tutoring/generation.
   - Use a second model (ideally another family) for `VERIFY_MODEL`.
   - Use a vision-language model for `VISION_MODEL` (PNG/JPG input + handwritten numerical steps).
-- **Optional fallback — OpenCode Go / any OpenAI-compatible provider** (`FALLBACK_*`). Calls automatically try the fallback when the primary fails.
-- **Optional voice — Sarvam** (`SARVAM_API_KEY`, `SARVAM_STT_MODEL`). Without a key, the UI’s microphone button uses browser Web Speech in Chrome/Edge.
+- **Optional fallback — OpenCode Go** (`FALLBACK_BASE_URL=https://opencode.ai/inference/go/openai/v1`, `FALLBACK_API_KEY`, `FALLBACK_MODEL`). Calls automatically try the fallback when the primary fails. The backend sends the required `x-opencode-session` header and a non-generic User-Agent. Pick a Go model from `https://opencode.ai/inference/go/v1/models` using your key. OpenCode Go is intended for coding-agent traffic, so treat it as a dev/fallback provider rather than the main classroom runtime.
+- **Optional voice — Sarvam** (`SARVAM_API_KEY`, `SARVAM_STT_MODEL`, default `saaras:v4`). Without a key, the UI’s microphone button uses browser Web Speech in Chrome/Edge.
 
 Keys are read server-side only; `.env` is gitignored and never sent to the browser. No provider key is required to explore the demo.
 

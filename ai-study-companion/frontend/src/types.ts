@@ -1,4 +1,4 @@
-export type ViewName = 'today' | 'study' | 'practice' | 'teachback' | 'plan'
+export type ViewName = 'today' | 'tutor' | 'practice'
 
 export interface Citation {
   n: number
@@ -90,6 +90,8 @@ export interface SubjectSummary {
   short_name: string
   color: string
   enrolled: boolean
+  status?: 'active' | 'completed' | null
+  active?: boolean
   exam_date?: string | null
   days_to_exam?: number | null
   priority: number
@@ -98,6 +100,28 @@ export interface SubjectSummary {
   n_concepts: number
   n_chunks: number
   n_mastered: number
+}
+
+export interface Flashcard {
+  front: string
+  back: string
+  concept_id: string
+  citation: Citation
+}
+
+export interface LibraryFile {
+  source: string
+  subject_id: string
+  title: string
+  type: string
+  n_chunks: number
+}
+
+export interface IngestJob {
+  job_id: string
+  status: 'queued' | 'running' | 'done' | 'error'
+  progress: number
+  message: string
 }
 
 export interface StreakData {
@@ -228,6 +252,7 @@ export interface TeachMePlan {
   skipped: number
   total: number
   current_step?: TeachMeStep | null
+  remaining_concept_ids?: string[]
   created_at?: string | null
   updated_at?: string | null
 }

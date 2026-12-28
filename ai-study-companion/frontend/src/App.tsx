@@ -1,42 +1,35 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
-  Archive, BookOpen, CalendarDays, CheckCircle2, ClipboardCheck, Flame, LayoutDashboard,
-  MessageCircleQuestion, RefreshCw, Sparkles, XCircle,
+  BookOpen, CheckCircle2, ClipboardCheck, Info, LayoutDashboard, RefreshCw, XCircle,
 } from 'lucide-react'
 import { api, DEMO_STUDENT_ID } from './api'
-import type {
-  BacklogItem, Citation, DashboardData, ViewName,
-} from './types'
+import type { BacklogItem, Citation, DashboardData, ViewName } from './types'
 import { TodayView } from './views/TodayView'
-import { StudyView } from './views/StudyView'
+import { TutorView, type TutorIntent } from './views/TutorView'
 import { PracticeView } from './views/PracticeView'
-import { TeachBackView, type TeachBackIntent } from './views/TeachBackView'
-import { PlanView } from './views/PlanView'
-import type { TeachIntent } from './components/TeachMeRunner'
 import { SourceModal } from './components/SourceModal'
 import { BacklogDrawer } from './components/BacklogDrawer'
+import { SubjectsModal } from './components/SubjectsModal'
 
 const NAV_ITEMS: { id: ViewName; label: string; icon: React.ReactNode }[] = [
-  { id: 'today', label: 'Today', icon: <LayoutDashboard size={19} /> },
-  { id: 'study', label: 'Study', icon: <BookOpen size={19} /> },
-  { id: 'practice', label: 'Practice', icon: <ClipboardCheck size={19} /> },
-  { id: 'teachback', label: 'Teach Back', icon: <MessageCircleQuestion size={19} /> },
-  { id: 'plan', label: 'Plan', icon: <CalendarDays size={19} /> },
+  { id: 'today', label: 'Today', icon: <LayoutDashboard size={18} /> },
+  { id: 'tutor', label: 'Tutor', icon: <BookOpen size={18} /> },
+  { id: 'practice', label: 'Practice', icon: <ClipboardCheck size={18} /> },
 ]
 
 interface ToastState { id: number; message: string; tone: 'info' | 'success' }
 
 export default function App() {
   const [view, setView] = useState<ViewName>('today')
-  const [visitedStudy, setVisitedStudy] = useState(false)
+  const [visitedTutor, setVisitedTutor] = useState(false)
   const [dashboard, setDashboard] = useState<DashboardData | null>(null)
   const [backlog, setBacklog] = useState<BacklogItem[]>([])
   const [loadError, setLoadError] = useState<string | null>(null)
   const [initialLoading, setInitialLoading] = useState(true)
   const [backlogOpen, setBacklogOpen] = useState(false)
+  const [subjectsOpen, setSubjectsOpen] = useState(false)
   const [sourceCitation, setSourceCitation] = useState<Citation | null>(null)
-  const [studyIntent, setStudyIntent] = useState<TeachIntent | null>(null)
-  const [teachBackIntent, setTeachBackIntent] = useState<TeachBackIntent | null>(null)
+  const [tutorIntent, setTutorIntent] = useState<TutorIntent | null>(null)
   const [toast, setToast] = useState<ToastState | null>(null)
   const toastTimer = useRef<number | null>(null)
 
@@ -47,71 +40,64 @@ export default function App() {
   }, [])
 
   const refreshDashboard = useCallback(async (silent = true) => {
-    if (!silent) setInitialLoading(true)
     try {
       const [dash, items] = await Promise.all([api.getDashboard(DEMO_STUDENT_ID), api.getBacklog(DEMO_STUDENT_ID)])
       setDashboard(dash)
       setBacklog(items)
       setLoadError(null)
     } catch (err) {
-      if (!dashboard) {
-        setLoadError(err instanceof Error ? err.message : 'Could not reach the Study Companion server.')
-      } else if (!silent) {
-        notify(err instanceof Error ? err.message : 'Could not refresh your data.')
-      }
-    } finally {
-      if (!silent) setInitialLoading(false)
+      if (!silent) notify(err instanceof Error ? err.message : 'Could not refresh your data.')
     }
-  }, [dashboard, notify])
+  }, [notify])
 
   useEffect(() => {
+    let alive = true
     setInitialLoading(true)
-    api.getDashboard(DEMO_STUDENT_ID)
-      .then(async (dash) => {
-        const items = await api.getBacklog(DEMO_STUDENT_ID)
+    Promise.all([api.getDashboard(DEMO_STUDENT_ID), api.getBacklog(DEMO_STUDENT_ID)])
+      .then(([dash, items]) => {
+        if (!alive) return
         setDashboard(dash)
         setBacklog(items)
         setLoadError(null)
       })
-      .catch((err) => setLoadError(err instanceof Error ? err.message : 'Could not reach the Study Companion server.'))
-      .finally(() => setInitialLoading(false))
+      .catch((err) => {
+        if (alive) setLoadError(err instanceof Error ? err.message : 'Could not reach the Study Companion server.')
+      })
+      .finally(() => { if (alive) setInitialLoading(false) })
+    return () => { alive = false }
   }, [])
 
   const go = useCallback((next: ViewName) => {
-    if (next === 'study') setVisitedStudy(true)
+    if (next === 'tutor') setVisitedTutor(true)
     setView(next)
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }, [])
 
   const openTeach = useCallback((conceptId?: string, subjectId?: string) => {
-    setStudyIntent({ conceptId, subjectId, nonce: Date.now() })
-    setVisitedStudy(true)
-    setView('study')
+    setTutorIntent({ mode: 'teach', conceptId, subjectId, nonce: Date.now() })
+    setVisitedTutor(true)
+    setView('tutor')
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }, [])
 
   const openTeachBack = useCallback((conceptId?: string) => {
-    setTeachBackIntent({ conceptId, nonce: Date.now() })
-    setView('teachback')
+    setTutorIntent({ mode: 'teachback', conceptId, nonce: Date.now() })
+    setVisitedTutor(true)
+    setView('tutor')
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }, [])
 
-  const resolveBacklog = useCallback(async (item: BacklogItem) => {
+  const resolveBacklog = useCallback(async () => {
     await refreshDashboard(true)
-    const remaining = backlog.length - 1
-    notify(
-      remaining === 0 ? 'Backlog cleared. One less thing to carry.' : 'One backlog item cleared.',
-      'success',
-    )
+    notify(backlog.length <= 1 ? 'Backlog cleared.' : 'Backlog item cleared.', 'success')
   }, [backlog.length, notify, refreshDashboard])
 
   if (initialLoading && !dashboard) {
     return (
       <div className="app-loading">
-        <div className="loading-mark"><Sparkles size={28} /></div>
+        <span className="loading-mark"><BookOpen size={26} /></span>
         <h1>Study Companion</h1>
-        <p>Waking up your course and mastery map…</p>
-        <div className="loading-dots"><span /><span /><span /></div>
+        <p>Loading your courses…</p>
       </div>
     )
   }
@@ -119,7 +105,7 @@ export default function App() {
   if (loadError || !dashboard) {
     return (
       <div className="app-error">
-        <div className="error-mark"><XCircle size={30} /></div>
+        <div className="error-mark"><XCircle size={28} /></div>
         <h1>Cannot reach Study Companion</h1>
         <p>{loadError || 'The backend server is not responding.'}</p>
         <div className="error-help">
@@ -127,90 +113,57 @@ export default function App() {
           <code>cd ai-study-companion\backend</code>
           <code>..\..\.venv\Scripts\python.exe -m uvicorn app.main:app --port 8000</code>
         </div>
-        <button className="btn btn-primary" onClick={() => { setInitialLoading(true); api.getDashboard(DEMO_STUDENT_ID).then((d) => { setDashboard(d); setLoadError(null); return api.getBacklog(DEMO_STUDENT_ID) }).then(setBacklog).catch((e) => setLoadError(e.message)).finally(() => setInitialLoading(false)) }}>
+        <button
+          className="btn btn-primary"
+          onClick={() => {
+            setInitialLoading(true)
+            setLoadError(null)
+            Promise.all([api.getDashboard(DEMO_STUDENT_ID), api.getBacklog(DEMO_STUDENT_ID)])
+              .then(([d, items]) => { setDashboard(d); setBacklog(items) })
+              .catch((e) => setLoadError(e instanceof Error ? e.message : 'Could not reach the server.'))
+              .finally(() => setInitialLoading(false))
+          }}
+        >
           <RefreshCw size={16} /> Try again
         </button>
       </div>
     )
   }
 
-  const demoMode = dashboard.online_mode.mode === 'demo'
+  const live = dashboard.online_mode.mode === 'live'
   const initials = dashboard.student.name.slice(0, 1).toUpperCase()
 
   return (
     <div className="app-shell">
-      <aside className="sidebar">
-        <button className="brand" onClick={() => go('today')}>
-          <span className="brand-mark"><Sparkles size={20} /></span>
-          <span className="brand-copy">
-            <strong>Study Companion</strong>
-            <em>Understand. Don’t just answer.</em>
-          </span>
+      <header className="topbar">
+        <button className="brand" onClick={() => go('today')} type="button">
+          <span className="brand-mark"><BookOpen size={18} /></span>
+          <span>Study Companion</span>
         </button>
 
-        <nav className="side-nav" aria-label="Main navigation">
+        <nav className="top-nav" aria-label="Main navigation">
           {NAV_ITEMS.map((item) => (
             <button
               key={item.id}
+              type="button"
               className={`nav-item ${view === item.id ? 'is-active' : ''}`}
               onClick={() => go(item.id)}
               aria-current={view === item.id ? 'page' : undefined}
             >
               {item.icon}
               <span>{item.label}</span>
-              {item.id === 'study' && studyIntent && view !== 'study' && <i className="nav-dot" />}
             </button>
           ))}
         </nav>
 
-        <div className="sidebar-spacer" />
-
-        <div className="sidebar-tools">
-          <button className={`backlog-button ${backlog.length > 0 ? 'has-items' : ''}`} onClick={() => setBacklogOpen(true)}>
-            <span className="backlog-icon"><Archive size={18} /></span>
-            <span className="backlog-copy">
-              <em>Backlog</em>
-              <strong>{backlog.length === 0 ? 'Nothing waiting' : `${backlog.length} to revisit`}</strong>
-            </span>
-            {backlog.length > 0 && <span className="backlog-count">{backlog.length}</span>}
-          </button>
-
-          <div className="streak-mini">
-            <span className="streak-mini-icon"><Flame size={18} /></span>
-            <div>
-              <strong>{dashboard.streak.current} day{dashboard.streak.current === 1 ? '' : 's'}</strong>
-              <span>active study streak</span>
-            </div>
-          </div>
-
-          <div className="profile-chip">
-            <span className="profile-avatar">{initials}</span>
-            <div>
-              <strong>{dashboard.student.name}</strong>
-              <span>{dashboard.subjects.filter((s) => s.enrolled).length} subjects · demo learner</span>
-            </div>
-          </div>
-
-          <div className={`mode-badge ${demoMode ? 'is-demo' : 'is-live'}`} title={demoMode ? 'Retrieval, quizzes, Teach Back and planning are fully local. Add API keys in backend/.env for live LLM answers.' : 'Live LLM provider configured'}>
-            <span className="mode-dot" />
-            {demoMode ? 'Demo mode · add API keys for live AI' : 'Live AI connected'}
-          </div>
+        <div className="topbar-right">
+          <span className={`conn-dot ${live ? 'is-live' : ''}`} title={live ? 'AI provider connected' : 'Local mode'} aria-label={live ? 'AI provider connected' : 'Local mode'} />
+          <span className="user-chip">
+            <span className="user-avatar">{initials}</span>
+            {dashboard.student.name}
+          </span>
         </div>
-      </aside>
-
-      <div className="mobile-topbar">
-        <button className="brand brand-mobile" onClick={() => go('today')}>
-          <span className="brand-mark"><Sparkles size={18} /></span>
-          <strong>Study Companion</strong>
-        </button>
-        <div className="mobile-actions">
-          <span className="mobile-streak"><Flame size={16} /> {dashboard.streak.current}</span>
-          <button className="mobile-backlog" onClick={() => setBacklogOpen(true)} aria-label="Open backlog">
-            <Archive size={18} />
-            {backlog.length > 0 && <span>{backlog.length}</span>}
-          </button>
-        </div>
-      </div>
+      </header>
 
       <main className="app-main">
         {view === 'today' && (
@@ -220,18 +173,20 @@ export default function App() {
             onTeachBack={openTeachBack}
             onGo={go}
             onOpenBacklog={() => setBacklogOpen(true)}
+            onOpenSubjects={() => setSubjectsOpen(true)}
+            onOpenSource={setSourceCitation}
           />
         )}
 
-        {visitedStudy && (
-          <div className={view === 'study' ? '' : 'view-hidden'}>
-            <StudyView
+        {visitedTutor && (
+          <div className={view === 'tutor' ? '' : 'tab-pane is-hidden'}>
+            <TutorView
               studentId={DEMO_STUDENT_ID}
               subjects={dashboard.subjects}
-              intent={studyIntent}
+              intent={tutorIntent}
               onOpenSource={setSourceCitation}
               onRefresh={() => refreshDashboard(true)}
-              onGo={go}
+              onGoToday={() => go('today')}
               notify={notify}
             />
           </div>
@@ -244,39 +199,42 @@ export default function App() {
             onOpenSource={setSourceCitation}
             onRefresh={() => refreshDashboard(true)}
             onGo={go}
-            notify={notify}
-          />
-        )}
-
-        {view === 'teachback' && (
-          <TeachBackView
-            studentId={DEMO_STUDENT_ID}
-            subjects={dashboard.subjects}
-            intent={teachBackIntent}
-            onOpenSource={setSourceCitation}
-            onRefresh={() => refreshDashboard(true)}
-            notify={notify}
-          />
-        )}
-
-        {view === 'plan' && (
-          <PlanView
-            dashboard={dashboard}
-            onOpenSource={setSourceCitation}
-            onRefresh={() => refreshDashboard(true)}
-            onStartTeach={openTeach}
-            onOpenBacklog={() => setBacklogOpen(true)}
+            onTeachBack={openTeachBack}
+            onOpenSubjects={() => setSubjectsOpen(true)}
             notify={notify}
           />
         )}
       </main>
 
+      <nav className="bottom-nav" aria-label="Main navigation">
+        {NAV_ITEMS.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            className={view === item.id ? 'is-active' : ''}
+            onClick={() => go(item.id)}
+            aria-current={view === item.id ? 'page' : undefined}
+          >
+            {item.icon}
+            <span>{item.label}</span>
+          </button>
+        ))}
+      </nav>
+
       <BacklogDrawer
         open={backlogOpen}
         items={backlog}
         onClose={() => setBacklogOpen(false)}
-        onResolved={(item) => resolveBacklog(item)}
+        onResolved={() => resolveBacklog()}
         onError={(m) => notify(m)}
+      />
+
+      <SubjectsModal
+        open={subjectsOpen}
+        studentId={DEMO_STUDENT_ID}
+        onClose={() => setSubjectsOpen(false)}
+        onChanged={() => refreshDashboard(true)}
+        notify={notify}
       />
 
       {sourceCitation && (
@@ -285,7 +243,7 @@ export default function App() {
 
       {toast && (
         <div key={toast.id} className={`toast ${toast.tone === 'success' ? 'toast-success' : ''}`} role="status">
-          {toast.tone === 'success' ? <CheckCircle2 size={17} /> : <Sparkles size={16} />}
+          {toast.tone === 'success' ? <CheckCircle2 size={17} /> : <Info size={16} />}
           <span>{toast.message}</span>
         </div>
       )}

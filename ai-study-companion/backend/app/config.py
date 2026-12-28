@@ -98,6 +98,7 @@ class Settings(BaseSettings):
     BKT_GUESS_MCQ: float = 0.25
     BKT_GUESS_SHORT: float = 0.05
     BKT_GUESS_NUMERICAL: float = 0.02
+    BKT_MAX_DELTA: float = 0.15          # max mastery movement from one interaction (smoothly capped)
 
     # ------------------------------------------------------------------ #
     # Forgetting curve

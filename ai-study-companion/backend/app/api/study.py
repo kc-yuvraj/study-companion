@@ -15,12 +15,14 @@ from app.services.catalog import catalog_map, subject_display, subject_summaries
 from app.services.lessons import citations_for_concept, get_lesson
 from app.services.planner import build_study_plan
 from app.services.progress import compute_streak
+from app.subjects import normalize_subject_id
 from app.study_schemas import (
     ActivityCreate,
     BacklogCreate,
     BacklogItemOut,
     StudentUpdateIn,
     SubjectSettingIn,
+    SubjectStatusIn,
     TeachBackFollowUpOut,
     TeachBackFollowUpRequest,
     TeachBackOut,
@@ -79,22 +81,53 @@ async def get_subjects(student_id: str = Query(default="s_demo")) -> list[dict]:
 
 @router.post("/students/{student_id}/subjects")
 async def add_or_update_subject(student_id: str, body: SubjectSettingIn) -> list[dict]:
+    """Enroll in a catalog/existing subject, or create a custom subject from a name."""
     _require_student(student_id)
     index = get_index()
-    if not index.has_subject(body.subject_id):
-        raise HTTPException(status_code=404, detail=f"Subject {body.subject_id} has no content.")
-    meta = catalog_map().get(body.subject_id, {})
+    cat = catalog_map()
+
+    # Resolve by explicit subject_id, or by a matching catalog name, or create a slug.
+    name = (body.name or "").strip()
+    subject_id = normalize_subject_id(body.subject_id) if body.subject_id else None
+    if not subject_id and name:
+        matches = [sid for sid, meta in cat.items() if meta.get("name", "").strip().lower() == name.lower()]
+        if matches:
+            subject_id = matches[0]
+        else:
+            # Existing index subjects not in the local catalog can also match by title.
+            for s in index.get_subjects():
+                sid = s["subject_id"]
+                if sid.lower() == name.lower() or sid.replace("_", " ").lower() == name.lower():
+                    subject_id = sid
+                    break
+        if not subject_id:
+            subject_id = normalize_subject_id(name)
+    if not subject_id:
+        raise HTTPException(status_code=400, detail="Provide a subject name or subject_id.")
+
+    meta = cat.get(subject_id, {})
     exam = body.exam_date
+    current = db.get_student_subject(student_id, subject_id)
     if exam is None:
-        current = db.get_student_subject(student_id, body.subject_id)
         if current and current.get("exam_date"):
             exam = date.fromisoformat(current["exam_date"])
         else:
             exam = date.today() + timedelta(days=int(meta.get("exam_offset_days", 7)))
     db.upsert_student_subject(
-        student_id, body.subject_id, exam_date=exam.isoformat(),
+        student_id, subject_id, exam_date=exam.isoformat(),
         priority=body.priority, daily_minutes=body.daily_minutes,
     )
+    return subject_summaries(student_id)
+
+
+@router.patch("/students/{student_id}/subjects/{subject_id}")
+async def set_subject_status(student_id: str, subject_id: str, body: SubjectStatusIn) -> list[dict]:
+    """Mark a subject completed (hidden from Today/Plan) or active again; progress is kept."""
+    _require_student(student_id)
+    current = db.get_student_subject(student_id, subject_id)
+    if current is None:
+        raise HTTPException(status_code=404, detail=f"Subject {subject_id} is not enrolled.")
+    db.set_student_subject_status(student_id, subject_id, body.status)
     return subject_summaries(student_id)
 
 
@@ -125,8 +158,7 @@ async def get_dashboard(student_id: str) -> dict:
     index = get_index()
     cat = catalog_map()
     summaries = subject_summaries(student_id)
-    enrolled = [s for s in summaries if s["enrolled"]]
-    active = enrolled or summaries
+    active = [s for s in summaries if s["enrolled"] and s.get("status", "active") == "active"]
     active.sort(key=lambda s: (-s["priority"], s["days_to_exam"] if s["days_to_exam"] is not None else 99))
 
     all_concepts: dict[str, dict] = {}
@@ -178,7 +210,7 @@ async def get_dashboard(student_id: str) -> dict:
             picked.append(w)
     weak = picked[:4]
 
-    # Find a "stuck" pair: a weak concept with a weak prerequisite that appears in the priority subject.
+    # Find a "stuck" pair: a weak concept with a weak prerequisite.
     stuck = None
     for w in weak:
         if w["weak_prerequisites"]:
@@ -186,7 +218,14 @@ async def get_dashboard(student_id: str) -> dict:
             break
 
     next_action = None
-    if stuck:
+    if not active:
+        next_action = {
+            "type": "manage_subjects", "concept_id": None, "concept_name": None, "subject_id": None,
+            "title": "Set up your subjects",
+            "description": "Add or reactivate a subject to start studying.",
+            "cta": "Manage subjects",
+        }
+    elif stuck:
         pre = stuck["prerequisite"]
         target = stuck["concept"]
         next_action = {
@@ -194,12 +233,9 @@ async def get_dashboard(student_id: str) -> dict:
             "concept_id": pre["concept_id"],
             "concept_name": pre["name"],
             "subject_id": target["subject_id"],
-            "title": f"Strengthen {pre['name']} first",
-            "description": (
-                f"{pre['name']} is a weak prerequisite for {target['name']} "
-                f"({int(target['mastery'] * 100)}% mastery). A short boost will make the next topic easier."
-            ),
-            "cta": f"Teach me {pre['name']}",
+            "title": f"Review {pre['name']} first",
+            "description": f"{pre['name']} is a prerequisite for {target['name']}.",
+            "cta": "Start session",
         }
     elif weak:
         w = weak[0]
@@ -208,20 +244,28 @@ async def get_dashboard(student_id: str) -> dict:
             "concept_id": w["concept_id"],
             "concept_name": w["name"],
             "subject_id": w["subject_id"],
-            "title": f"Start with {w['name']}",
-            "description": f"Your weakest concept right now has {int(w['mastery'] * 100)}% mastery.",
-            "cta": f"Teach me {w['name']}",
+            "title": f"Study {w['name']}",
+            "description": f"Start with {w['name']} from {w['subject_name']}.",
+            "cta": "Start session",
+        }
+    elif all_concepts:
+        next_action = {
+            "type": "quiz", "concept_id": None, "concept_name": None, "subject_id": active[0]["subject_id"],
+            "title": "Quick quiz",
+            "description": "Check what you remember from your active subjects.",
+            "cta": "Start quiz",
         }
     else:
         next_action = {
-            "type": "quiz", "concept_id": None, "concept_name": None, "subject_id": None,
-            "title": "Keep it fresh with a quick check",
-            "description": "No weak concepts detected yet. Take a short diagnostic quiz to calibrate.",
-            "cta": "Start a quick quiz",
+            "type": "manage_subjects", "concept_id": None, "concept_name": None,
+            "subject_id": active[0]["subject_id"],
+            "title": "Add resources",
+            "description": f"Upload notes for {active[0]['name']} to start studying it.",
+            "cta": "Add resources",
         }
 
     next_exam = None
-    exams = [s for s in enrolled if s["days_to_exam"] is not None and s["days_to_exam"] >= 0]
+    exams = [s for s in active if s["days_to_exam"] is not None and s["days_to_exam"] >= 0]
     if exams:
         e = min(exams, key=lambda s: s["days_to_exam"])
         next_exam = {"subject_id": e["subject_id"], "name": e["name"],
@@ -396,6 +440,10 @@ async def evaluate_teach_back(body: TeachBackRequest) -> TeachBackOut:
     _require_student(body.student_id)
     try:
         return teach_back_service.evaluate_teach_back(body)
+    except teach_back_service.TeachBackQualityError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except teach_back_service.TeachBackServiceError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -404,5 +452,9 @@ async def evaluate_teach_back(body: TeachBackRequest) -> TeachBackOut:
 async def evaluate_teach_back_follow_up(session_id: str, body: TeachBackFollowUpRequest) -> TeachBackFollowUpOut:
     try:
         return teach_back_service.evaluate_followup(session_id, body)
+    except teach_back_service.TeachBackQualityError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except teach_back_service.TeachBackServiceError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

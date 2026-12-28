@@ -28,32 +28,158 @@ logger = logging.getLogger(__name__)
 # Internal LLM output model
 # ------------------------------------------------------------------ #
 
+class _GradePoint(BaseModel):
+    """One rubric point with the exact student quote that proves it."""
+    present: int                         # 0 or 1
+    quote: str = ""                      # verbatim substring from the student's answer
+
+
 class _GradeOut(BaseModel):
-    """LLM response for short-answer grading."""
-    present: list[int]                  # 0 or 1 per rubric point
+    """Quote-backed LLM response for short-answer grading."""
+    points: list[_GradePoint]
     misconception: Optional[str] = None
+
+
+class GradingServiceError(RuntimeError):
+    """Raised when LLM grading is unavailable or returns unusable output."""
 
 
 # ------------------------------------------------------------------ #
 # Helpers
 # ------------------------------------------------------------------ #
 
+# These patterns are matched against the WHOLE stripped answer so words like
+# "natural", "signal", "conservation", "Na+", or "low-pass filter" are never
+# mistaken for a blank / skip / "n/a" reply.
 _DONT_KNOW_PATTERNS: list[str] = [
-    r"^\s*$",
     r"i\s+don'?t\s+know",
     r"i\s+do\s+not\s+know",
+    r"i\s+don'?t\s+understand",
+    r"don'?t\s+know",
     r"no\s+idea",
+    r"no\s+clue",
     r"not\s+sure",
     r"idk",
-    r"n/?a",
-    r"^\s*\.\s*$",
+    r"n\s*/?\s*a",
     r"skip",
+    r"skip\s+(?:this|it)",
     r"pass",
+    r"pass\s+(?:this|it)",
+    r"unknown",
+    r"none",
+    r"nothing",
 ]
-
 _DONT_KNOW_RE = re.compile(
-    "|".join(_DONT_KNOW_PATTERNS), re.IGNORECASE
+    r"^(?:" + "|".join(_DONT_KNOW_PATTERNS) + r")[.!?…]*$",
+    re.IGNORECASE,
 )
+
+_GIBBERISH_MESSAGE = "Please write a clear explanation in your own words."
+
+
+def _is_dont_know(answer: str) -> bool:
+    """True only for an empty answer or an exact whole-answer 'don't know' reply."""
+    text = (answer or "").strip()
+    if not text:
+        return True
+    return bool(_DONT_KNOW_RE.fullmatch(text))
+
+
+def _looks_like_gibberish(answer: str) -> bool:
+    """Reject obvious keyboard mash, repeated junk, or incoherent short answers.
+
+    Deliberately conservative: real technical answers can contain repeated terms
+    (e.g. 'limit' twice) or unusual words, so only strong signals trigger this.
+    """
+    text = (answer or "").strip()
+    if len(text) < 3:
+        return False
+
+    low = text.lower()
+    letters = re.findall(r"[a-z]+", low)
+    ns = re.sub(r"\s+", "", low)
+
+    # Repeated character runs (e.g. "aaaaaaaa", "sooooo") or almost no variety.
+    if re.search(r"([a-z])\1{4,}", low):
+        return True
+    # Character variety only makes sense for a solid mash token; normal prose
+    # (even long explanations) naturally has low character diversity.
+    if not any(ch.isspace() for ch in low) and len(ns) >= 24 and len(set(ns)) / len(ns) < 0.16:
+        return True
+
+    # Mostly symbols / no real words.
+    if len(letters) == 0:
+        return True if len(text) >= 4 else False
+
+    # Mostly vowel-less tokens (e.g. "asdf qwer zxcv") -> keyboard mash.
+    vowelless = [t for t in letters if len(t) >= 3 and not re.search(r"[aeiouy]", t)]
+    if vowelless and len(vowelless) * 2 >= len(letters):
+        return True
+
+    # No spaces and a very long single token with low vowel density -> mash.
+    if len(letters) == 1 and len(letters[0]) >= 30:
+        token = letters[0]
+        vowel_ratio = sum(ch in "aeiouy" for ch in token) / len(token)
+        if vowel_ratio < 0.2:
+            return True
+
+    # Single long token that uses consonants only (keyboard mash like "asdfghjkl").
+    for token in letters:
+        if len(token) >= 8:
+            vowel_ratio = sum(ch in "aeiouy" for ch in token) / len(token)
+            longest_consonants = max((len(m.group(0)) for m in re.finditer(r"[^aeiouy]+", token)), default=0)
+            if vowel_ratio < 0.16 and longest_consonants >= 6:
+                return True
+
+    # Very low lexical diversity in a multi-word answer (copy/repeat junk).
+    if len(letters) >= 8:
+        unique_ratio = len(set(letters)) / len(letters)
+        most_common = max(letters.count(w) for w in set(letters))
+        if unique_ratio < 0.34 or most_common / len(letters) > 0.38:
+            return True
+
+    # Repeated two-word chunks ("function must function must ...").
+    if len(letters) >= 12:
+        bigrams = list(zip(letters, letters[1:]))
+        top_bigram = max(bigrams.count(b) for b in set(bigrams))
+        if top_bigram / len(bigrams) > 0.22:
+            return True
+
+    return False
+
+
+def _normalize_for_quote(text: str) -> str:
+    """Case/whitespace-insensitive normalisation for verifying LLM evidence quotes."""
+    cleaned = (text or "").replace("’", "'").replace("‘", "'").replace("—", "-").replace("–", "-")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().lower()
+    return cleaned.strip(" .,;:!?\"'`")
+
+
+def _quote_is_valid(quote: str, answer: str) -> bool:
+    """A quote must actually occur in the answer and be substantive enough to prove a point."""
+    q = _normalize_for_quote(quote)
+    a = _normalize_for_quote(answer)
+    if not q or q not in a:
+        return False
+    # Do not let one-word/keyword echoes count as proof, but allow a
+    # substantive one-word answer when the quote is the whole answer.
+    words = re.findall(r"[a-z0-9]+", q)
+    if len(words) < 2:
+        return len(q) >= 8 or (q == a and len(a) >= 3)
+    return True
+
+
+def _enforce_quote_backed_points(points: list[_GradePoint], rubric: list[str], answer: str) -> list[int]:
+    """Force present=0 for any rubric point without a valid verbatim quote from the answer."""
+    present: list[int] = []
+    for i in range(len(rubric)):
+        if i >= len(points):
+            present.append(0)
+            continue
+        pt = points[i]
+        supported = int(pt.present) == 1 and _quote_is_valid(pt.quote, answer)
+        present.append(1 if supported else 0)
+    return present
 
 # Patterns for scientific notation:  2.3e4  |  2.3x10^4  |  2.3*10^4
 _SCI_CROSS = re.compile(
@@ -182,35 +308,51 @@ def _grade_numerical(q: QuestionFull, raw: str) -> tuple[float, bool, Optional[s
         correct = abs(student_val - key_val) <= tol
         return (1.0 if correct else 0.0), correct, None
 
+    unit_text = unit_text.strip()
+    raw_tol = max(q.tolerance * abs(key_val), 1e-6)
+    raw_number_matches = abs(student_val - key_val) <= raw_tol
+
+    # Right number but no unit -> partial credit only. Wrong number -> zero.
     if not unit_text:
-        return 0.5, False, f"Unit missing. Include the unit with your answer (expected {expected_unit})."
+        if raw_number_matches:
+            return 0.5, False, f"Unit missing. Include the unit with your answer (expected {expected_unit})."
+        return 0.0, False, f"Numerical value is off. Recheck the calculation and include the unit ({expected_unit})."
 
     student_q = _quantity(student_val, unit_text)
-    key_q = _quantity(key_val, expected_unit)
     if student_q is None:
-        return 0.5, False, f"Unrecognized unit '{unit_text}'. Expected a unit compatible with {expected_unit}."
+        if raw_number_matches:
+            return 0.5, False, f"Unrecognized unit '{unit_text}'. Expected a unit compatible with {expected_unit}."
+        return 0.0, False, f"Numerical value is off and the unit '{unit_text}' is not recognized (expected {expected_unit})."
+
+    key_q = _quantity(key_val, expected_unit)
     if key_q is None:
-        # Key unit cannot be parsed — fall back to numeric comparison plus simple text check.
-        same_unit = unit_text.lower().strip() == expected_unit.lower().strip()
-        if not same_unit:
+        # Expected unit cannot be parsed by pint: fall back to a strict same-unit check.
+        same_unit = unit_text.lower() == expected_unit.lower()
+        if raw_number_matches and same_unit:
+            return 1.0, True, None
+        if raw_number_matches:
             return 0.5, False, f"Unit should be {expected_unit}."
-        tol = max(q.tolerance * abs(key_val), 1e-6)
-        correct = abs(student_val - key_val) <= tol
-        return (1.0 if correct else 0.0), correct, None
+        return 0.0, False, f"Numerical value is off. Recheck the calculation and unit ({expected_unit})."
 
     try:
-        if not student_q.is_compatible_with(key_q):
+        compatible = student_q.is_compatible_with(key_q)
+    except Exception:
+        compatible = False
+    if not compatible:
+        if raw_number_matches:
             return 0.5, False, f"Unit mismatch. Expected a unit compatible with {expected_unit}."
+        return 0.0, False, f"Numerical value is off and the unit should be compatible with {expected_unit}."
+
+    try:
         converted = float(student_q.to(key_q.units).magnitude)
     except Exception:
-        return 0.5, False, f"Unit mismatch. Expected a unit compatible with {expected_unit}."
+        if raw_number_matches:
+            return 0.5, False, f"Unit mismatch. Expected a unit compatible with {expected_unit}."
+        return 0.0, False, f"Numerical value is off and the unit should be compatible with {expected_unit}."
 
     tol = max(q.tolerance * abs(float(key_q.magnitude)), 1e-6)
-    correct = abs(converted - float(key_q.magnitude)) <= tol
-    if correct:
+    if abs(converted - float(key_q.magnitude)) <= tol:
         return 1.0, True, None
-    if abs(student_val - key_val) <= max(q.tolerance * abs(key_val), 1e-6):
-        return 0.0, False, f"Check the unit conversion; the value does not match {expected_unit}."
     return 0.0, False, f"Numerical value is off. Recheck the calculation and unit ({expected_unit})."
 
 
@@ -265,17 +407,23 @@ def grade_answer(
     # Short answer
     # ---------------------------------------------------------------- #
     if qtype == "short":
-        # Guard: empty / "I don't know" style responses -- no LLM call
-        if _DONT_KNOW_RE.search(answer):
-            logger.debug("grade_answer: short answer looks like 'don't know', skipping LLM")
+        answer = (answer or "").strip()
+        # Guard: empty / exact "I don't know" replies -- no LLM call.
+        if _is_dont_know(answer):
+            logger.debug("grade_answer: short answer is blank / 'don't know', skipping LLM")
             return 0.0, False, None
+
+        # Guard: obvious nonsense / copied repetition -- no LLM call.
+        if _looks_like_gibberish(answer):
+            logger.info("grade_answer: rejected gibberish short answer (len=%d)", len(answer))
+            return 0.0, False, _GIBBERISH_MESSAGE
 
         rubric = q.rubric or []
         if not rubric:
             # No rubric defined -- treat the reference answer itself as one rubric point
             rubric = [q.answer]
 
-        if not llm_available("fast"):
+        if not llm_available("gen"):
             present = [1 if rubric_point_present(answer, pt) else 0 for pt in rubric]
             score = sum(present) / len(rubric) if rubric else 0.0
             missing = [pt for pt, ok in zip(rubric, present) if not ok]
@@ -284,39 +432,50 @@ def grade_answer(
 
         rubric_text = "\n".join(f"  {i + 1}. {pt}" for i, pt in enumerate(rubric))
         n = len(rubric)
-        zero_one = ",".join(["0|1"] * n)
         prompt = (
             f"Question: {q.question}\n"
             f"Reference answer: {q.answer}\n"
-            f"Rubric key points (score each 1=present, 0=absent):\n{rubric_text}\n\n"
-            f"Student answer: {answer}\n\n"
-            "For EACH rubric point decide if the student covers it (1) or not (0).\n"
-            "Identify the main misconception if any, or null.\n"
-            f'Return JSON exactly: {{"present":[{zero_one}],"misconception":"...or null"}}'
+            f"Rubric key points:\n{rubric_text}\n\n"
+            f"Student answer:\n{answer}\n\n"
+            "Grade ONLY what the student's answer actually says. For every rubric point, return one object:\n"
+            '  {"present": 0 or 1, "quote": "<exact verbatim quote from the Student answer>"}\n\n'
+            "STRICT RULES:\n"
+            "- If present=1, quote MUST be copied word-for-word from the Student answer (not the reference answer, not paraphrased).\n"
+            "- The quote must genuinely prove that the rubric point is explained, not merely contain a keyword or repeat the question.\n"
+            "- If the answer is repetitive, incoherent, off-topic, or just restates terms without explaining, set present=0 for every point.\n"
+            "- If a rubric point is absent or only implied, set present=0 and quote=\"\".\n"
+            "- Return exactly one object per rubric point, in the same order.\n"
+            "Also identify the main misconception if any, or null.\n"
+            'Return JSON exactly: {"points":[{"present":0,"quote":""}, ...],"misconception":"...or null"}'
         )
 
         try:
             result: _GradeOut = chat_json(
                 prompt,
                 _GradeOut,
-                role="fast",
+                role="gen",
+                system=(
+                    "You are a strict grading assistant. Never award a rubric point without a verbatim "
+                    "supporting quote from the student's answer. Nonsense or repeated words must score zero."
+                ),
                 temperature=0.0,
             )
         except Exception as exc:
-            logger.warning("grade_answer LLM call failed: %s", exc)
-            return 0.0, False, None
+            logger.exception("Short-answer LLM grading failed: %s", exc)
+            raise GradingServiceError(
+                "Short-answer grading is temporarily unavailable. Please try again."
+            ) from exc
 
-        # Clamp each element to 0/1; pad or trim to match rubric length
-        present = [max(0, min(1, int(v))) for v in result.present]
-        if len(present) < n:
-            present += [0] * (n - len(present))
-        present = present[:n]
-
+        present = _enforce_quote_backed_points(result.points, rubric, answer)
         score = sum(present) / n if n else 0.0
-        correct = score >= settings.REFUSE_SCORE_THRESHOLD  # reuse threshold; 0.35 is fine
-        # Override: require at least 60% of rubric points for "correct"
+        # Require at least 60% of rubric points for "correct".
         correct = score >= 0.6
-        return score, correct, result.misconception
+        # Partial credit can still reveal a real misconception, so keep it.
+        misconception = (result.misconception or "").strip() or None
+        if not correct and not misconception:
+            missing = [pt for pt, ok in zip(rubric, present) if not ok]
+            misconception = ("Missing key idea(s): " + "; ".join(missing[:2])) if missing else None
+        return score, correct, misconception
 
     logger.error("grade_answer: unknown question type %r", qtype)
     return 0.0, False, None

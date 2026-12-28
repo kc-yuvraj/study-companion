@@ -49,14 +49,14 @@ export function BacklogDrawer({ open, items, onClose, onResolved, onError }: Bac
       <aside className="drawer" role="dialog" aria-modal="true" aria-label="Backlog" onMouseDown={(e) => e.stopPropagation()}>
         <header className="drawer-head">
           <div>
-            <div className="eyebrow"><Archive size={13} /> Remembered, not forgotten</div>
+            <p className="kicker"><Archive size={13} /> Backlog</p>
             <h2>Backlog <span className="count-pill">{items.length}</span></h2>
           </div>
           <button className="icon-button" onClick={onClose} aria-label="Close backlog"><X size={19} /></button>
         </header>
 
         <p className="drawer-note">
-          Skipping something moves it here instead of deleting it. Clear an item after you revisit that idea — no guilt, just a short list.
+          Skipping a step moves it here. Mark an item cleared after you revisit it.
         </p>
 
         <div className="drawer-list">
@@ -64,7 +64,7 @@ export function BacklogDrawer({ open, items, onClose, onResolved, onError }: Bac
             <div className="empty-state">
               <div className="empty-icon"><CheckCircle2 size={24} /></div>
               <h3>Backlog is clear</h3>
-              <p>Nothing is waiting. Keep going at your own pace.</p>
+              <p>Nothing is waiting.</p>
             </div>
           )}
           {items.map((item) => (

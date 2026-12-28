@@ -63,6 +63,11 @@ def apply_quiz_results(
     now_iso = datetime.now(timezone.utc).isoformat()
 
     changes: dict[str, MasteryChange] = {}
+    # Cap the *net* movement per concept for this whole quiz submission, not
+    # just each question update. Otherwise several questions on one concept
+    # stack their +0.15 caps into a single-quiz jump.
+    quiz_start_p: dict[str, float] = {}
+    max_delta = max(0.0, float(settings.BKT_MAX_DELTA))
 
     for res in results:
         qid = res["question_id"]
@@ -77,7 +82,11 @@ def apply_quiz_results(
                 row = mastery_rows[cid]
 
             p_before = float(row["p_known"])
+            quiz_start_p.setdefault(cid, p_before)
             p_after = bkt_update(p_before, is_correct, qtype)
+            if max_delta > 0:
+                start = quiz_start_p[cid]
+                p_after = max(max(0.02, start - max_delta), min(min(0.98, start + max_delta), p_after))
 
             n_attempts = int(row["n_attempts"]) + 1
             n_correct = int(row["n_correct"]) + (1 if is_correct else 0)
@@ -106,7 +115,7 @@ def apply_quiz_results(
             changes[cid] = MasteryChange(
                 concept_id=cid,
                 name=cname,
-                before=round(p_before, 3),
+                before=round(quiz_start_p[cid], 3),
                 after=round(p_after, 3),
             )
 

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowLeft, ArrowRight, BookOpen, Check, CheckCircle2, Circle, GraduationCap,
+  ArrowRight, BookOpen, Check, CheckCircle2, Circle, GraduationCap,
   ListChecks, Play, RotateCcw, SkipForward, Sparkles, XCircle,
 } from 'lucide-react'
 import { api } from '../api'
@@ -74,7 +74,7 @@ function QuizTeachStep({
     return (
       <div className="lesson-error inline-alert">
         <XCircle size={18} /><span>{error}</span>
-        <button className="btn btn-quiet btn-sm" onClick={() => void onSkip()} disabled={busy}>Skip to Backlog</button>
+        <button className="btn btn-quiet btn-sm" onClick={() => void onSkip()} disabled={busy}>Skip for now</button>
       </div>
     )
   }
@@ -86,7 +86,7 @@ function QuizTeachStep({
       studentId={studentId}
       onOpenSource={onOpenSource}
       notify={notify}
-      actionLabel="Continue Teach Me"
+      actionLabel="Continue session"
       onAction={onComplete}
       actionBusy={busy}
     />
@@ -96,11 +96,14 @@ function QuizTeachStep({
 export function TeachMeRunner({
   studentId, subjects, intent, onOpenSource, onRefresh, onGoToday, notify,
 }: TeachMeRunnerProps) {
-  const enrolled = useMemo(() => subjects.filter((s) => s.enrolled), [subjects])
+  const enrolled = useMemo(
+    () => subjects.filter((s) => s.enrolled && (s.status ?? 'active') === 'active'),
+    [subjects],
+  )
   const [graphs, setGraphs] = useState<Record<string, GraphData>>({})
   const [setupSubjects, setSetupSubjects] = useState<Set<string>>(new Set())
   const [selectedConcepts, setSelectedConcepts] = useState<Set<string>>(new Set())
-  const [conceptsTouched, setConceptsTouched] = useState(false)
+  const [, setConceptsTouched] = useState(false)
   const [plan, setPlan] = useState<TeachMePlan | null>(null)
   const [building, setBuilding] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -213,13 +216,13 @@ export function TeachMeRunner({
       setSelectedConcepts(next)
       setConceptsTouched(false)
     }
-  }, [intent?.nonce, graphs])
+  }, [intent?.nonce])
 
   const buildFromSetup = () => {
     const subjectIds = Array.from(setupSubjects)
-    if (subjectIds.length === 0) { notify('Choose at least one subject for your path.'); return }
+    if (subjectIds.length === 0) { notify('Choose at least one subject.'); return }
     const chosen = Array.from(selectedConcepts).filter((cid) => conceptMeta.some((c) => c.id === cid && subjectIds.includes(c.subject_id)))
-    if (chosen.length === 0) { notify('Choose at least one concept for your path.'); return }
+    if (chosen.length === 0) { notify('Choose at least one concept.'); return }
     const allCount = conceptMeta.filter((c) => subjectIds.includes(c.subject_id)).length
     const conceptIds = chosen.length === allCount ? [] : chosen // [] = all concepts in the chosen subjects
     void createPlan(subjectIds, conceptIds)
@@ -246,7 +249,7 @@ export function TeachMeRunner({
       const updated = await api.skipTeachStep(plan.plan_id, plan.current_step.id, studentId)
       setPlan(updated)
       await onRefresh()
-      notify('Moved to Backlog — you can come back to it anytime.')
+      notify('Moved to Backlog.')
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Could not skip that step.')
     } finally {
@@ -268,29 +271,45 @@ export function TeachMeRunner({
 
   const current: TeachMeStep | null = plan?.current_step || null
   const stepIndex = plan && current ? plan.steps.findIndex((s) => s.id === current.id) + 1 : 0
+  const remainingConcepts = plan?.remaining_concept_ids || []
+
+  const continueNextConcepts = async () => {
+    if (!plan || remainingConcepts.length === 0) return
+    setBusy(true)
+    setError(null)
+    try {
+      const res = await api.createTeachMePlan(studentId, plan.subject_ids, remainingConcepts)
+      setPlan(res)
+      setShowPath(false)
+      await onRefresh()
+      window.scrollTo({ top: 0, behavior: 'smooth' })
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not build the next session.')
+    } finally {
+      setBusy(false)
+    }
+  }
 
   if (building && !plan) {
     return (
       <div className="teach-loading">
-        <div className="teach-loading-mark"><Sparkles size={25} /></div>
-        <h3>Building your learning path…</h3>
-        <p>Ordering concepts, adding prerequisite boosts, and mixing in quick checks and teach-backs.</p>
+        <h3>Building your session…</h3>
+        <p>Ordering concepts, adding prerequisite review, and preparing quick checks and teach-backs.</p>
       </div>
     )
   }
 
   if (!plan) {
-    const enrolledIds = new Set(enrolled.map((s) => s.subject_id))
     const visibleConcepts = conceptMeta.filter((c) => setupSubjects.has(c.subject_id))
     return (
       <div className="teach-setup">
         <div className="teach-setup-intro">
           <div className="teach-setup-mark"><GraduationCap size={24} /></div>
           <div>
-            <p className="eyebrow">Teach Me</p>
-            <h3>Turn a subject, or a few topics, into a guided path.</h3>
+            <p className="kicker">Teach Me</p>
+            <h3>Build a study session</h3>
             <p>
-              You’ll get short lessons, quick checks, and Teach It Back moments in a sensible order. Weak prerequisites get boosted first, and you can skip anything — it goes to Backlog instead of vanishing.
+              Each session has 5–7 steps: a short lesson, a quick check, and a Teach It Back for up to two concepts. Weak prerequisites are reviewed first, and you can skip anything — skipped steps move to Backlog.
             </p>
           </div>
         </div>
@@ -298,10 +317,10 @@ export function TeachMeRunner({
         <div className="setup-block">
           <div className="setup-block-head">
             <div>
-              <span className="eyebrow">1 · Choose subjects</span>
-              <h4>What do you want to work on?</h4>
+              <span className="kicker">Subjects</span>
+              <h4>Choose subjects</h4>
             </div>
-            <span className="muted small">Choose one subject for exam mode, or mix a few.</span>
+            <span className="muted small">Pick one subject for exam prep, or mix a few.</span>
           </div>
           <div className="subject-pick-grid">
             {enrolled.map((s) => {
@@ -319,19 +338,19 @@ export function TeachMeRunner({
                   <span className="subject-dot" />
                   <div>
                     <strong>{s.name}</strong>
-                    <span>{s.n_concepts} concepts · {Math.round(s.mastery * 100)}% mastery</span>
+                    <span>{s.n_concepts} concepts</span>
                   </div>
                 </button>
               )
             })}
-            {enrolled.length === 0 && <p className="muted">No subjects enrolled yet. Add one from the Plan page.</p>}
+            {enrolled.length === 0 && <p className="muted">No active subjects yet. Add or reactivate a subject from Subjects &amp; Resources on Today.</p>}
           </div>
         </div>
 
         <div className="setup-block">
           <div className="setup-block-head">
             <div>
-              <span className="eyebrow">2 · Pick concepts</span>
+              <span className="kicker">Concepts</span>
               <h4>All of them, or just the ones you choose</h4>
             </div>
             <button type="button" className="text-button" onClick={selectAllInSubjects} disabled={setupSubjects.size === 0}>
@@ -356,9 +375,6 @@ export function TeachMeRunner({
                     <span className="concept-check">{checked ? <Check size={13} /> : null}</span>
                     <span className="subject-dot" style={{ background: s?.color }} />
                     <span className="concept-pick-name">{c.name}</span>
-                    <span className={`concept-pick-mastery ${c.mastery < 0.4 ? 'is-low' : c.mastery < 0.7 ? 'is-mid' : 'is-high'}`}>
-                      {Math.round(c.mastery * 100)}%
-                    </span>
                   </button>
                 )
               })}
@@ -369,13 +385,12 @@ export function TeachMeRunner({
         {error && <div className="inline-alert"><XCircle size={16} /><span>{error}</span></div>}
         <div className="teach-setup-footer">
           <p className="muted small">
-            <Sparkles size={14} /> Prerequisite boosts are added automatically when a foundation is weak. Every concept gets a lesson, a quick check, and a Teach It Back.
+            <ListChecks size={14} /> Later concepts continue in a new session once this one ends.
           </p>
-          <button className="btn btn-primary btn-lg" onClick={buildFromSetup} disabled={building || !!intent?.conceptId}>
-            <Play size={17} fill="currentColor" /> {building ? 'Building…' : 'Build my Teach Me plan'}
+          <button className="btn btn-primary btn-lg" onClick={buildFromSetup} disabled={building || !!intent?.conceptId || enrolled.length === 0}>
+            <Play size={17} fill="currentColor" /> {building ? 'Building…' : 'Build session'}
           </button>
         </div>
-        {(enrolled.length === 0 || !enrolledIds.size) && <p className="muted small">No enrolled subjects found.</p>}
       </div>
     )
   }
@@ -384,8 +399,8 @@ export function TeachMeRunner({
     <div className="teach-plan">
       <header className="plan-runner-head">
         <div>
-          <p className="eyebrow"><GraduationCap size={14} /> Teach Me path</p>
-          <h2>{plan.completed === plan.total && plan.total > 0 ? 'You finished this path.' : 'One step at a time.'}</h2>
+          <p className="kicker"><GraduationCap size={14} /> Teach Me session</p>
+          <h2>{plan.completed === plan.total && plan.total > 0 ? 'Session complete' : 'Current step'}</h2>
           <div className="plan-progress-row">
             <div className="plan-progress-track"><span style={{ width: `${plan.total ? ((plan.completed + plan.skipped) / plan.total) * 100 : 0}%` }} /></div>
             <span>{plan.completed} done{plan.skipped > 0 ? ` · ${plan.skipped} in Backlog` : ''} · {plan.total} steps</span>
@@ -393,10 +408,10 @@ export function TeachMeRunner({
         </div>
         <div className="plan-runner-actions">
           <button type="button" className="btn btn-quiet btn-sm" onClick={() => setShowPath((v) => !v)}>
-            <ListChecks size={15} /> {showPath ? 'Hide path' : 'View path'}
+            <ListChecks size={15} /> {showPath ? 'Hide steps' : 'View steps'}
           </button>
           <button type="button" className="btn btn-quiet btn-sm" onClick={startOver}>
-            <RotateCcw size={14} /> New plan
+            <RotateCcw size={14} /> New session
           </button>
         </div>
       </header>
@@ -418,11 +433,22 @@ export function TeachMeRunner({
       {!current && (
         <div className="path-complete-card">
           <div className="path-complete-mark"><CheckCircle2 size={30} /></div>
-          <h3>Path complete</h3>
-          <p>{plan.completed} steps done{plan.skipped > 0 ? `, ${plan.skipped} moved to Backlog` : ''}. Your mastery map and plan just updated.</p>
+          <h3>Session complete</h3>
+          <p>
+            {plan.completed} step{plan.completed === 1 ? '' : 's'} done{plan.skipped > 0 ? `, ${plan.skipped} moved to Backlog` : ''}.
+            {remainingConcepts.length > 0 ? ` ${remainingConcepts.length} more concept${remainingConcepts.length === 1 ? '' : 's'} left in this plan.` : ''}
+          </p>
           <div className="path-complete-actions">
-            <button className="btn btn-primary btn-lg" onClick={onGoToday}>Back to Today <ArrowRight size={17} /></button>
-            <button className="btn btn-quiet btn-lg" onClick={startOver}><RotateCcw size={15} /> Build another path</button>
+            {remainingConcepts.length > 0 ? (
+              <button className="btn btn-primary btn-lg" onClick={() => void continueNextConcepts()} disabled={busy}>
+                {busy ? 'Building…' : 'Continue to next concepts'} <ArrowRight size={17} />
+              </button>
+            ) : (
+              <button className="btn btn-primary btn-lg" onClick={onGoToday}>Back to Today <ArrowRight size={17} /></button>
+            )}
+            <button className="btn btn-quiet btn-lg" onClick={startOver} disabled={busy}>
+              <RotateCcw size={15} /> New session
+            </button>
           </div>
         </div>
       )}
@@ -451,7 +477,7 @@ export function TeachMeRunner({
               onOpenSource={onOpenSource}
               onComplete={completeCurrentStep}
               onSkip={skipCurrentStep}
-              completeLabel={current.step_type === 'review' ? 'Review done — continue' : 'I’ve got this — continue'}
+              completeLabel={current.step_type === 'review' ? 'Finish review' : 'Continue'}
               busy={busy}
             />
           )}
@@ -482,7 +508,7 @@ export function TeachMeRunner({
               onOpenSource={onOpenSource}
               onRefresh={onRefresh}
               onComplete={completeCurrentStep}
-              completeLabel="Continue Teach Me"
+              completeLabel="Continue session"
               notify={notify}
             />
           )}

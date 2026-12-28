@@ -1,7 +1,7 @@
 import type {
-  BacklogItem, ChatResponse, DashboardData, GraphData, LessonPayload, QuestionPublic, ReportData,
-  SourceData, StudyPlan, SubjectSummary, SubmitOut, TeachBackFollowUpOut, TeachBackOut, TeachMePlan,
-  VisionSteps,
+  BacklogItem, ChatResponse, DashboardData, Flashcard, GraphData, IngestJob, LessonPayload,
+  LibraryFile, QuestionPublic, ReportData, SourceData, StudyPlan, SubjectSummary, SubmitOut,
+  TeachBackFollowUpOut, TeachBackOut, TeachMePlan, VisionSteps,
 } from './types'
 
 export const DEMO_STUDENT_ID = 's_demo'
@@ -59,10 +59,25 @@ export const api = {
     request<BacklogItem>(`/backlog/${studentId}/${itemId}/resolve`, { method: 'POST' }),
   getStreak: (studentId = DEMO_STUDENT_ID) => request<DashboardData['streak']>(`/streak/${studentId}`),
 
-  addSubject: (payload: { subject_id: string; exam_date?: string; priority?: number; daily_minutes?: number }, studentId = DEMO_STUDENT_ID) =>
+  addSubject: (payload: { subject_id?: string; name?: string; exam_date?: string; priority?: number; daily_minutes?: number }, studentId = DEMO_STUDENT_ID) =>
     request<SubjectSummary[]>(`/students/${studentId}/subjects`, { method: 'POST', body: JSON.stringify(payload) }),
+  updateSubjectStatus: (subjectId: string, status: 'active' | 'completed', studentId = DEMO_STUDENT_ID) =>
+    request<SubjectSummary[]>(`/students/${studentId}/subjects/${encodeURIComponent(subjectId)}`, { method: 'PATCH', body: JSON.stringify({ status }) }),
   removeSubject: (subjectId: string, studentId = DEMO_STUDENT_ID) =>
-    request<SubjectSummary[]>(`/students/${studentId}/subjects/${subjectId}`, { method: 'DELETE' }),
+    request<SubjectSummary[]>(`/students/${studentId}/subjects/${encodeURIComponent(subjectId)}`, { method: 'DELETE' }),
+  getFlashcards: (subjectId?: string | null, n = 10, studentId = DEMO_STUDENT_ID) => {
+    const params = new URLSearchParams({ n: String(n) })
+    if (subjectId) params.set('subject_id', subjectId)
+    return request<Flashcard[]>(`/learner/${studentId}/flashcards?${params.toString()}`)
+  },
+  ingestResource: (file: File, subjectId?: string | null) => {
+    const form = new FormData()
+    form.append('file', file)
+    if (subjectId) form.append('subject_id', subjectId)
+    return request<IngestJob>('/ingest', { method: 'POST', body: form })
+  },
+  getIngestJob: (jobId: string) => request<IngestJob>(`/ingest/${encodeURIComponent(jobId)}`),
+  getLibrary: () => request<LibraryFile[]>('/library'),
 
   chat: (payload: {
     student_id: string
@@ -134,11 +149,5 @@ export const api = {
     form.append('file', file)
     form.append('student_id', studentId)
     return request<VisionSteps>(`/quiz/${quizId}/questions/${questionId}/steps`, { method: 'POST', body: form })
-  },
-  transcribeVoice: (file: Blob, languageCode = 'en-IN') => {
-    const form = new FormData()
-    form.append('file', file, 'speech.webm')
-    form.append('language_code', languageCode)
-    return request<{ transcript: string }>('/voice/transcribe', { method: 'POST', body: form })
   },
 }

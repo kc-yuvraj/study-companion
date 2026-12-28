@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 from pathlib import Path
 from typing import Literal, Optional
@@ -74,6 +75,18 @@ def save_chunks(chunks: list[Chunk], path: Path | str) -> None:
                 existing_ids.add(c.id)
                 new_count += 1
     logger.info("Saved %d new chunks to %s (total: %d)", new_count, target_path, len(existing_ids))
+
+
+def write_chunks(chunks: list[Chunk], path: Path | str) -> None:
+    """Atomically replace a chunks JSONL file with exactly the provided list."""
+    target_path = Path(path)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.with_name(target_path.name + ".tmp")
+    with tmp_path.open("w", encoding="utf-8") as f:
+        for c in chunks:
+            f.write(c.model_dump_json() + "\n")
+    os.replace(tmp_path, target_path)
+    logger.info("Wrote %d chunks to %s", len(chunks), target_path)
 
 
 def load_chunks(path: Path | str) -> list[Chunk]:

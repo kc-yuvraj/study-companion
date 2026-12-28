@@ -131,6 +131,7 @@ def init_db() -> None:
                 exam_date   TEXT,
                 priority    REAL DEFAULT 1.0,
                 daily_minutes INT DEFAULT 45,
+                status      TEXT DEFAULT 'active',
                 created_at  TEXT,
                 PRIMARY KEY(student_id, subject_id)
             );
@@ -209,6 +210,10 @@ def init_db() -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_questions_subject ON questions(subject_id)"
         )
+        # Lightweight migration for subject enrollment status.
+        subj_cols = {row[1] for row in conn.execute("PRAGMA table_info(student_subjects)").fetchall()}
+        if "status" not in subj_cols:
+            conn.execute("ALTER TABLE student_subjects ADD COLUMN status TEXT DEFAULT 'active'")
         conn.commit()
     logger.info("DB initialized at %s", settings.DB_PATH)
 
@@ -588,6 +593,20 @@ def get_student_subject(student_id: str, subject_id: str) -> Optional[dict]:
         (student_id, subject_id),
     ).fetchone()
     return dict(row) if row else None
+
+
+def set_student_subject_status(student_id: str, subject_id: str, status: str) -> Optional[dict]:
+    """Set a subject enrollment to 'active' or 'completed' without deleting progress."""
+    if status not in ("active", "completed"):
+        raise ValueError("status must be 'active' or 'completed'")
+    conn = _get_conn()
+    with _lock:
+        conn.execute(
+            "UPDATE student_subjects SET status=? WHERE student_id=? AND subject_id=?",
+            (status, student_id, subject_id),
+        )
+        conn.commit()
+    return get_student_subject(student_id, subject_id)
 
 
 def delete_student_subject(student_id: str, subject_id: str) -> None:

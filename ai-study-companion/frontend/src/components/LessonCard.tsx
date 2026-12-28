@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react'
-import { AlertTriangle, ArrowRight, BookOpen, CheckCircle2, Lightbulb, RotateCcw } from 'lucide-react'
+import { AlertTriangle, ArrowRight, CheckCircle2, RotateCcw, SkipForward } from 'lucide-react'
 import { api } from '../api'
 import type { Citation, LessonPayload } from '../types'
 import { SourceButton } from './Bits'
-import { pct } from '../lib/format'
+import { MathText } from './MathText'
 
 interface LessonCardProps {
   studentId: string
@@ -19,7 +19,7 @@ interface LessonCardProps {
 
 export function LessonCard({
   studentId, conceptId, mode = 'lesson', titleOverride, onOpenSource, onComplete, onSkip,
-  completeLabel = 'I’ve got this — continue', busy = false,
+  completeLabel = 'Continue', busy = false,
 }: LessonCardProps) {
   const [data, setData] = useState<LessonPayload | null>(null)
   const [loading, setLoading] = useState(true)
@@ -37,13 +37,13 @@ export function LessonCard({
   }, [conceptId, studentId, reloadKey])
 
   if (loading) {
-    return <div className="lesson-card lesson-loading"><div className="skeleton-line lg" /><div className="skeleton-line" /><div className="skeleton-line short" /></div>
+    return <div className="lesson-card"><div className="skeleton-line lg" /><div className="skeleton-line" /><div className="skeleton-line short" /></div>
   }
   if (error || !data) {
     return (
       <div className="lesson-card lesson-error">
-        <AlertTriangle size={20} />
-        <div><strong>Lesson could not load.</strong><p>{error || 'Try again.'}</p></div>
+        <AlertTriangle size={18} />
+        <span>{error || 'Could not load lesson.'}</span>
         <button className="btn btn-ghost btn-sm" onClick={() => setReloadKey((k) => k + 1)}><RotateCcw size={14} /> Retry</button>
       </div>
     )
@@ -57,60 +57,49 @@ export function LessonCard({
     <article className="lesson-card">
       <header className="lesson-head">
         <div>
-          <div className="lesson-kicker">
-            <span className="subject-dot" style={{ background: data.subject.color }} />
-            {data.subject.name}
-            <span className="kicker-sep">·</span>
-            {isReview ? 'Review break' : 'Micro-lesson'}
-          </div>
-          <h2>{titleOverride || lesson.title || data.name}</h2>
-        </div>
-        <div className="lesson-mastery">
-          <span>Current mastery</span>
-          <strong>{pct(data.mastery)}</strong>
+          <div className="lesson-kicker">{data.subject.name} · {isReview ? 'Review' : 'Lesson'}</div>
+          <h2><MathText text={titleOverride || lesson.title || data.name} /></h2>
         </div>
       </header>
 
-      {lesson.summary && <p className="lesson-summary">{lesson.summary}</p>}
+      {lesson.summary && <p className="lesson-summary"><MathText text={lesson.summary} /></p>}
 
       {isReview ? (
         <div className="review-points">
-          <h3><Lightbulb size={17} /> Keep these ideas within reach</h3>
+          <h3>Key points</h3>
           <ul>
-            {(lesson.key_points || []).map((kp, i) => <li key={i}>{kp.label}</li>)}
+            {(lesson.key_points || []).map((kp, i) => <li key={i}><MathText text={kp.label} /></li>)}
           </ul>
-          {lesson.takeaway && <p className="takeaway-pill"><strong>One line:</strong> {lesson.takeaway}</p>}
+          {lesson.takeaway && <p className="takeaway-pill"><MathText text={lesson.takeaway} /></p>}
         </div>
       ) : (
         <>
           {lesson.sections?.map((section, i) => (
             <section key={i} className="lesson-section">
               <h3>{section.heading}</h3>
-              <p>{section.body}</p>
+              <p><MathText text={section.body} /></p>
             </section>
           ))}
 
           {lesson.example && (
             <section className="worked-example">
-              <div className="eyebrow"><BookOpen size={14} /> Worked example</div>
-              <p className="example-prompt">{lesson.example.prompt}</p>
+              <div className="section-label">Example</div>
+              <p className="example-prompt"><MathText text={lesson.example.prompt} /></p>
               <ol>
-                {lesson.example.steps?.map((step, i) => <li key={i}>{step}</li>)}
+                {lesson.example.steps?.map((step, i) => <li key={i}><MathText text={step} /></li>)}
               </ol>
-              <div className="example-answer"><CheckCircle2 size={16} /> {lesson.example.answer}</div>
+              <div className="example-answer"><CheckCircle2 size={15} /> <MathText text={lesson.example.answer} /></div>
             </section>
           )}
 
           {lesson.takeaway && (
-            <div className="takeaway-pill">
-              <strong>Takeaway</strong> {lesson.takeaway}
-            </div>
+            <div className="takeaway-pill"><strong>Summary:</strong> <MathText text={lesson.takeaway} /></div>
           )}
 
           {lesson.common_mistake && (
             <div className="mistake-pill">
-              <AlertTriangle size={16} />
-              <span><strong>Common mistake:</strong> {lesson.common_mistake}</span>
+              <AlertTriangle size={15} />
+              <span><strong>Common mistake:</strong> <MathText text={lesson.common_mistake} /></span>
             </div>
           )}
         </>
@@ -118,19 +107,19 @@ export function LessonCard({
 
       <div className="lesson-source-row">
         <SourceButton citation={firstCite} onOpenSource={onOpenSource} />
-        <span className="muted small">Read the original after the simpler version. It helps.</span>
+        <span className="muted small">Read the original after the lesson.</span>
       </div>
 
       {(onComplete || onSkip) && (
         <footer className="lesson-actions">
           {onComplete && (
-            <button className="btn btn-primary btn-lg" onClick={() => void onComplete()} disabled={busy}>
-              {busy ? 'Saving…' : completeLabel} <ArrowRight size={17} />
+            <button className="btn btn-primary" onClick={() => void onComplete()} disabled={busy}>
+              {busy ? 'Saving…' : completeLabel} <ArrowRight size={16} />
             </button>
           )}
           {onSkip && (
             <button className="btn btn-quiet" onClick={() => void onSkip()} disabled={busy}>
-              Skip for now
+              <SkipForward size={15} /> Skip for now
             </button>
           )}
         </footer>

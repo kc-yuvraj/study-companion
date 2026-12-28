@@ -56,54 +56,63 @@ def build_index(chunks: list[Chunk]) -> None:
 
     vectors = embed_texts(embed_inputs, batch_size=32)
 
-    # 2. Qdrant local storage
-    client = QdrantClient(path=str(settings.QDRANT_DIR))
-    collections = [c.name for c in client.get_collections().collections]
-    if COLLECTION_NAME in collections:
-        client.delete_collection(COLLECTION_NAME)
+    # 2. Qdrant local storage. The local Qdrant client locks its storage folder,
+    # so release any cached in-process client before rebuilding (e.g. after an upload).
+    with _index_lock:
+        _dispose_index_locked()
+        client = QdrantClient(path=str(settings.QDRANT_DIR))
+        try:
+            collections = [c.name for c in client.get_collections().collections]
+            if COLLECTION_NAME in collections:
+                client.delete_collection(COLLECTION_NAME)
 
-    client.create_collection(
-        collection_name=COLLECTION_NAME,
-        vectors_config=VectorParams(size=int(vectors.shape[1]), distance=Distance.COSINE),
-    )
+            client.create_collection(
+                collection_name=COLLECTION_NAME,
+                vectors_config=VectorParams(size=int(vectors.shape[1]), distance=Distance.COSINE),
+            )
 
-    points = [
-        PointStruct(id=idx, vector=vectors[idx].tolist(), payload=chunk.model_dump())
-        for idx, chunk in enumerate(chunks)
-    ]
-    client.upsert(collection_name=COLLECTION_NAME, points=points)
+            points = [
+                PointStruct(id=idx, vector=vectors[idx].tolist(), payload=chunk.model_dump())
+                for idx, chunk in enumerate(chunks)
+            ]
+            client.upsert(collection_name=COLLECTION_NAME, points=points)
 
-    # Create payload indexes for filtering
-    client.create_payload_index(
-        collection_name=COLLECTION_NAME,
-        field_name="topic",
-        field_schema=PayloadSchemaType.KEYWORD,
-    )
-    client.create_payload_index(
-        collection_name=COLLECTION_NAME,
-        field_name="concept_ids",
-        field_schema=PayloadSchemaType.KEYWORD,
-    )
-    client.create_payload_index(
-        collection_name=COLLECTION_NAME,
-        field_name="subject_id",
-        field_schema=PayloadSchemaType.KEYWORD,
-    )
+            # Create payload indexes for filtering
+            client.create_payload_index(
+                collection_name=COLLECTION_NAME,
+                field_name="topic",
+                field_schema=PayloadSchemaType.KEYWORD,
+            )
+            client.create_payload_index(
+                collection_name=COLLECTION_NAME,
+                field_name="concept_ids",
+                field_schema=PayloadSchemaType.KEYWORD,
+            )
+            client.create_payload_index(
+                collection_name=COLLECTION_NAME,
+                field_name="subject_id",
+                field_schema=PayloadSchemaType.KEYWORD,
+            )
+        finally:
+            try:
+                client.close()
+            except Exception:
+                pass
 
-    logger.info("Qdrant index stored at %s (%d points)", settings.QDRANT_DIR, len(points))
+        logger.info("Qdrant index stored at %s (%d points)", settings.QDRANT_DIR, len(points))
 
-    # 3. BM25 keyword index
-    tokenized_corpus = [_tokenize(c.text) for c in chunks]
-    bm25 = BM25Okapi(tokenized_corpus)
-    bm25_data = {
-        "bm25": bm25,
-        "ids": [c.id for c in chunks],
-    }
-    settings.BM25_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with settings.BM25_PATH.open("wb") as f:
-        pickle.dump(bm25_data, f)
+        # 3. BM25 keyword index
+        tokenized_corpus = [_tokenize(c.text) for c in chunks]
+        bm25 = BM25Okapi(tokenized_corpus)
+        bm25_data = {
+            "bm25": bm25,
+            "ids": [c.id for c in chunks],
+        }
+        settings.BM25_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with settings.BM25_PATH.open("wb") as f:
+            pickle.dump(bm25_data, f)
 
-    logger.info("BM25 index saved to %s", settings.BM25_PATH)
+        logger.info("BM25 index saved to %s", settings.BM25_PATH)
 
 
 @dataclass
@@ -231,14 +240,25 @@ class Index:
 
 
 _index_instance: Optional[Index] = None
-_index_lock = threading.Lock()
+_index_lock = threading.RLock()
+
+
+def _dispose_index_locked() -> None:
+    """Close and drop the cached index client. Caller must hold _index_lock."""
+    global _index_instance
+    inst = _index_instance
+    _index_instance = None
+    if inst is not None:
+        try:
+            inst.client.close()
+        except Exception:
+            logger.debug("Index client close failed", exc_info=True)
 
 
 def reset_index() -> None:
     """Drop the in-memory index singleton (used after rebuilding data or in tests)."""
-    global _index_instance
     with _index_lock:
-        _index_instance = None
+        _dispose_index_locked()
 
 
 def get_index() -> Index:

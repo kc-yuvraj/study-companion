@@ -49,18 +49,27 @@ def build_teach_plan(req: TeachMePlanCreate) -> TeachMePlanOut:
     if not student:
         raise ValueError("Student not found")
 
-    enrolled = [s["subject_id"] for s in db.get_student_subjects(req.student_id)]
+    all_settings = db.get_student_subjects(req.student_id)
+    enrolled = [s["subject_id"] for s in all_settings if (s.get("status") or "active") == "active"]
     selected_concepts = [c for c in req.concept_ids if c in index.concepts]
+    all_catalog_ids = [s["subject_id"] for s in index.get_subjects()]
+    # If the student has any enrollment rows, only active subjects may be studied.
+    allowed_subject_ids = set(enrolled) if all_settings else set(all_catalog_ids)
     if req.subject_ids:
-        subject_ids = [s for s in req.subject_ids if index.has_subject(s)]
+        subject_ids = [s for s in req.subject_ids if s in allowed_subject_ids and index.has_subject(s)]
     elif selected_concepts:
-        subject_ids = sorted({index.concepts[c].get("subject_id", "general") for c in selected_concepts})
+        subject_ids = sorted({
+            index.concepts[c].get("subject_id", "general") for c in selected_concepts
+            if index.concepts[c].get("subject_id", "general") in allowed_subject_ids
+        })
     elif enrolled:
         subject_ids = enrolled
+    elif not all_settings:
+        subject_ids = all_catalog_ids
     else:
-        subject_ids = [s["subject_id"] for s in index.get_subjects()]
+        subject_ids = []
     if not subject_ids:
-        raise ValueError("No subjects with content available")
+        raise ValueError("No active subjects with content available. Add or reactivate a subject first.")
 
     if selected_concepts:
         selected_concepts = [c for c in selected_concepts if index.concepts[c].get("subject_id") in subject_ids]
@@ -111,11 +120,12 @@ def build_teach_plan(req: TeachMePlanCreate) -> TeachMePlanOut:
                 cursors[sid] += 1
                 ordered.append((sid, cid, cid in booster_ids))
 
-    # Build steps: lesson -> quiz -> teach_back for each concept; add a review break
-    # after every two concepts.
+    # Keep a session focused: at most 2 concepts -> lesson+quiz+teach-back each,
+    # plus one review break after the second concept (max 7 steps).
+    session_ordered = ordered[:2]
     steps: list[dict] = []
     concept_count = 0
-    for sid, cid, booster in ordered:
+    for sid, cid, booster in session_ordered:
         cname = index.concepts[cid]["name"]
         prefix = "Prerequisite boost: " if booster else ""
         steps.append({"step_type": "lesson", "concept_id": cid, "subject_id": sid,
@@ -125,7 +135,7 @@ def build_teach_plan(req: TeachMePlanCreate) -> TeachMePlanOut:
         steps.append({"step_type": "teach_back", "concept_id": cid, "subject_id": sid,
                       "title": f"{prefix}Teach it back: {cname}", "estimated_minutes": STEP_MINUTES["teach_back"]})
         concept_count += 1
-        if concept_count % 2 == 0:
+        if concept_count % 2 == 0 and len(steps) < 7:
             steps.append({"step_type": "review", "concept_id": cid, "subject_id": sid,
                           "title": f"Review break: {cname}", "estimated_minutes": STEP_MINUTES["review"]})
 
@@ -163,6 +173,8 @@ def serialize_plan(plan_id: str, student_id: str) -> TeachMePlanOut:
     completed = sum(1 for s in steps_out if s.status == "completed")
     skipped = sum(1 for s in steps_out if s.status == "skipped")
     current = next((s for s in steps_out if s.status == "pending"), None)
+    covered = {s.concept_id for s in steps_out}
+    remaining = [cid for cid in dict.fromkeys(plan.get("concept_scope", [])) if cid not in covered]
     return TeachMePlanOut(
         plan_id=plan["id"],
         student_id=plan["student_id"],
@@ -172,6 +184,7 @@ def serialize_plan(plan_id: str, student_id: str) -> TeachMePlanOut:
         skipped=skipped,
         total=len(steps_out),
         current_step=current,
+        remaining_concept_ids=remaining,
         created_at=plan.get("created_at"),
         updated_at=plan.get("updated_at"),
     )

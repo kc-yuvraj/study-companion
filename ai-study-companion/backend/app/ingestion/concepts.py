@@ -383,6 +383,13 @@ def _build_subject_concepts(
     return chunks, scoped_concepts, graph_dict
 
 
+def build_subject_concepts(
+    chunks: list[Chunk], subject_id: str
+) -> tuple[list[Chunk], dict, dict]:
+    """Build concept tags, topics, and graph for one subject's chunks."""
+    return _build_subject_concepts(chunks, normalize_subject_id(subject_id))
+
+
 def build_concepts(chunks: list[Chunk]) -> tuple[list[Chunk], dict, dict]:
     """Build subject-isolated concepts, topics, and dependency graphs from chunks."""
     groups: dict[str, list[Chunk]] = {}

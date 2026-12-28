@@ -1,6 +1,7 @@
 """Multi-subject, exam-aware, interleaved study plan generator."""
 from __future__ import annotations
 
+import logging
 from datetime import date, timedelta
 from typing import Any
 
@@ -12,6 +13,8 @@ from app.services.catalog import catalog_map, days_to_exam, subject_display
 from app.services.lessons import citations_for_concept
 from app.study_schemas import PlanDay, PlanItem, PlanSubjectSummary, StudyPlanOut
 
+logger = logging.getLogger(__name__)
+
 
 def _topo_weak_first(concepts: dict[str, dict], graph: dict, masteries: dict[str, float]) -> list[str]:
     """Order concepts so prerequisites come first, choosing weak ready concepts sooner."""
@@ -21,11 +24,20 @@ def _topo_weak_first(concepts: dict[str, dict], graph: dict, masteries: dict[str
     for u, v in graph.get("edges", []):
         if u in concepts and v in concepts:
             G.add_edge(u, v)
-    # Break cycles defensively (seed data is a DAG).
+    # Break cycles defensively (seed data is a DAG). Keep original concept ids:
+    # drop edges inside each strongly connected component while retaining the
+    # inter-component prerequisite edges, which always form a DAG.
     try:
-        G = nx.DiGraph(nx.condensation(G, scc=True).edges())
+        sccs = list(nx.strongly_connected_components(G))
+        comp_of = {node: idx for idx, comp in enumerate(sccs) for node in comp}
+        D = nx.DiGraph()
+        D.add_nodes_from(cids)
+        for u, v in G.edges():
+            if comp_of.get(u) != comp_of.get(v):
+                D.add_edge(u, v)
+        G = D
     except Exception:
-        pass
+        logger.exception("Could not condense concept graph; continuing with raw edges")
     remaining = set(cids)
     ordered: list[str] = []
     while remaining:
@@ -52,9 +64,12 @@ def build_study_plan(student_id: str, start: date | None = None) -> StudyPlanOut
     today = start or date.today()
     index = get_index()
     cat = catalog_map()
-    settings = db.get_student_subjects(student_id)
+    settings = [
+        s for s in db.get_student_subjects(student_id)
+        if (s.get("status") or "active") == "active"
+    ]
     if not settings:
-        return StudyPlanOut(student_id=student_id, generated_for=today, horizon_days=0, notes=["Add a subject to generate a plan."])
+        return StudyPlanOut(student_id=student_id, generated_for=today, horizon_days=0, notes=["Add or reactivate a subject to generate a plan."])
 
     states: dict[str, dict[str, Any]] = {}
     max_dte = 0

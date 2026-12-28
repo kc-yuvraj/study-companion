@@ -1,5 +1,6 @@
-import { Mic } from 'lucide-react'
+import { useState } from 'react'
 import { MicButton } from './MicButton'
+import { normalizeNumericInput, toSuperscript } from '../lib/math'
 
 export interface NumericParts {
   mantissa: string
@@ -10,8 +11,8 @@ export interface NumericParts {
 export const emptyNumeric = (): NumericParts => ({ mantissa: '', exponent: '', unit: '' })
 
 export function numericAnswerString(parts: NumericParts): string {
-  const m = parts.mantissa.trim().replace(',', '.')
-  const e = parts.exponent.trim().replace(',', '.')
+  const m = normalizeNumericInput(parts.mantissa).replace(/\s+/g, '')
+  const e = normalizeNumericInput(parts.exponent).replace(/\s+/g, '')
   const u = parts.unit.trim()
   if (!m) return ''
   const number = e ? `${m}e${e}` : m
@@ -19,11 +20,11 @@ export function numericAnswerString(parts: NumericParts): string {
 }
 
 export function numericPreview(parts: NumericParts): string {
-  const m = parts.mantissa.trim()
-  const e = parts.exponent.trim()
+  const m = normalizeNumericInput(parts.mantissa)
+  const e = normalizeNumericInput(parts.exponent)
   const u = parts.unit.trim()
   if (!m) return 'Enter a value to preview'
-  const base = e ? `${m} × 10^${e}` : m
+  const base = e ? `${m} × 10${toSuperscript(e)}` : m
   return u ? `${base} ${u}` : base
 }
 
@@ -35,6 +36,7 @@ export function NumericFields({
   expectedUnit?: string | null
   disabled?: boolean
 }) {
+  const exp = normalizeNumericInput(parts.exponent)
   return (
     <div className="numeric-fields">
       <div className="numeric-row">
@@ -43,15 +45,17 @@ export function NumericFields({
           <input
             value={parts.mantissa}
             onChange={(e) => onChange({ ...parts, mantissa: e.target.value })}
-            placeholder="e.g. 4.0"
+            placeholder="e.g. 4.0 or 1,000"
             inputMode="decimal"
             disabled={disabled}
             aria-label="Numerical value"
           />
         </label>
-        <span className="times-ten">× 10<sup>^</sup></span>
+        <span className="times-ten" aria-hidden="true">
+          × 10{exp ? <sup>{exp.replace('-', '−')}</sup> : <sup className="exp-placeholder">n</sup>}
+        </span>
         <label className="field field-exponent">
-          <span>Exponent <em>optional</em></span>
+          <span>Power of 10 <em>optional</em></span>
           <input
             value={parts.exponent}
             onChange={(e) => onChange({ ...parts, exponent: e.target.value })}
@@ -73,7 +77,7 @@ export function NumericFields({
         </label>
       </div>
       <div className="numeric-preview">
-        <span>Will submit:</span> <strong>{numericPreview(parts)}</strong>
+        <span>Preview:</span> <strong>{numericPreview(parts)}</strong>
         {expectedUnit && <span className="unit-hint">Expected unit: {expectedUnit}</span>}
       </div>
     </div>
@@ -89,6 +93,7 @@ export function ShortAnswerField({
   disabled?: boolean
   placeholder?: string
 }) {
+  const [micError, setMicError] = useState<string | null>(null)
   return (
     <div className="short-answer-field">
       <textarea
@@ -100,9 +105,18 @@ export function ShortAnswerField({
         disabled={disabled}
       />
       <div className="textarea-tools">
-        <span className="muted small"><Mic size={13} /> Speak or type — your words are enough.</span>
-        <MicButton onTranscript={onTranscript} disabled={disabled} label="Dictate your answer" />
+        <span className="muted small">Type, or use the microphone and review the transcript before inserting.</span>
+        <MicButton
+          disabled={disabled}
+          label="Dictate your answer"
+          onError={(message) => setMicError(message || null)}
+          onTranscript={(text) => {
+            setMicError(null)
+            onTranscript(text)
+          }}
+        />
       </div>
+      {micError && <p className="field-error" role="alert">{micError}</p>}
     </div>
   )
 }

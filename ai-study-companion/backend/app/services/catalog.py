@@ -50,12 +50,23 @@ def subject_summaries(student_id: str) -> list[dict]:
     index = get_index()
     cat = catalog_map()
     enrolled = {s["subject_id"]: s for s in db.get_student_subjects(student_id)}
+    chunk_counts: dict[str, int] = {}
+    for chunk in index.chunks:
+        chunk_counts[chunk.subject_id] = chunk_counts.get(chunk.subject_id, 0) + 1
+
+    # Catalog/index subjects plus any custom subjects the student enrolled in.
+    subject_ids = [s["subject_id"] for s in index.get_subjects()]
+    for sid in enrolled:
+        if sid not in subject_ids:
+            subject_ids.append(sid)
+
     all_subjects = []
-    for s in index.get_subjects():
-        sid = s["subject_id"]
+    for sid in subject_ids:
         meta = cat.get(sid, {"subject_id": sid, "name": sid.replace("_", " ").title(),
-                             "short_name": sid.replace("_", " ").title(), "color": "#315c4c"})
+                             "short_name": sid.replace("_", " ").title(), "color": "#2563eb"})
         setting = enrolled.get(sid, {})
+        is_enrolled = sid in enrolled
+        status = (setting.get("status") or "active") if is_enrolled else None
         concepts = index.get_concepts(sid)
         cids = list(concepts.keys())
         masteries = learner_profile.get_concept_masteries(student_id, cids) if cids else {}
@@ -66,15 +77,17 @@ def subject_summaries(student_id: str) -> list[dict]:
             "subject_id": sid,
             "name": meta.get("name", sid),
             "short_name": meta.get("short_name", meta.get("name", sid)),
-            "color": meta.get("color", "#315c4c"),
-            "enrolled": sid in enrolled,
+            "color": meta.get("color", "#2563eb"),
+            "enrolled": is_enrolled,
+            "status": status,
+            "active": bool(is_enrolled and status == "active"),
             "exam_date": exam_date,
             "days_to_exam": dte,
             "priority": float(setting.get("priority", meta.get("priority", 1.0))),
             "daily_minutes": int(setting.get("daily_minutes", meta.get("daily_minutes", 45))),
             "mastery": avg,
             "n_concepts": len(cids),
-            "n_chunks": s.get("n_chunks", 0),
+            "n_chunks": chunk_counts.get(sid, 0),
             "n_mastered": sum(1 for m in masteries.values() if m >= 0.7),
         })
     all_subjects.sort(key=lambda x: (not x["enrolled"], x["subject_id"]))

@@ -31,14 +31,13 @@ export function SourceModal({ citation, onClose }: SourceModalProps) {
 
   const image = source?.image_url || citation.image_url
   const openUrl = source?.open_url || citation.open_url
-  const text = source?.chunk.text || citation.snippet
 
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Original source" onMouseDown={onClose}>
       <div className="source-modal" onMouseDown={(e) => e.stopPropagation()}>
         <header className="source-modal-head">
           <div>
-            <div className="eyebrow"><FileText size={13} /> View original source</div>
+            <div className="kicker"><FileText size={13} /> Original source</div>
             <h2>{citation.source_title}</h2>
             <p className="source-meta">{citation.source} · {locationLabel(citation.location)}</p>
           </div>

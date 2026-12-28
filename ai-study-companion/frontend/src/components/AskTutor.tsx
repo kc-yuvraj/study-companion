@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowUp, CheckCircle2, ImagePlus, Lightbulb, MessageCircle, Send, Sparkles, X, XCircle,
+  ArrowUp, CheckCircle2, ImagePlus, Lightbulb, MessageCircle, Send, X, XCircle,
 } from 'lucide-react'
 import { api } from '../api'
 import type {
   ChatMessage, Citation, QuestionPublic, SubjectSummary, SubmitOut,
 } from '../types'
-import { shortDate, uid } from '../lib/format'
+import { uid } from '../lib/format'
 import { CitationList } from './Bits'
+import { MathText } from './MathText'
 import { MicButton } from './MicButton'
 import { NumericFields, ShortAnswerField, emptyNumeric, numericAnswerString, type NumericParts } from './AnswerInputs'
 
@@ -40,13 +41,12 @@ const SUGGESTIONS: Record<string, string[]> = {
 interface CheckCardProps {
   question: QuestionPublic
   quizId: string
-  studentId: string
   onOpenSource: (citation: Citation) => void
   onRefresh: () => void | Promise<void>
   notify: (message: string) => void
 }
 
-function CheckQuestionCard({ question, quizId, studentId, onOpenSource, onRefresh, notify }: CheckCardProps) {
+function CheckQuestionCard({ question, quizId, onOpenSource, onRefresh, notify }: CheckCardProps) {
   const [answer, setAnswer] = useState('')
   const [parts, setParts] = useState<NumericParts>(emptyNumeric())
   const [busy, setBusy] = useState(false)
@@ -58,7 +58,7 @@ function CheckQuestionCard({ question, quizId, studentId, onOpenSource, onRefres
       ? numericAnswerString(parts)
       : answer.trim()
     if (!finalAnswer) {
-      notify('Add an answer first — even “I’m not sure” is useful.')
+      notify('Add an answer first.')
       return
     }
     setBusy(true)
@@ -79,10 +79,10 @@ function CheckQuestionCard({ question, quizId, studentId, onOpenSource, onRefres
   return (
     <div className="check-card">
       <div className="check-card-head">
-        <span className="eyebrow"><Lightbulb size={14} /> Quick check for understanding</span>
-        <span className="muted small">Not a test — it helps tune your next step.</span>
+        <span className="kicker"><Lightbulb size={14} /> Quick check</span>
+        <span className="muted small">Optional. Your answer updates progress for this concept.</span>
       </div>
-      <p className="check-question">{question.question}</p>
+      <p className="check-question"><MathText text={question.question} /></p>
 
       {!result && question.type === 'mcq' && (
         <div className="option-list is-compact">
@@ -94,13 +94,13 @@ function CheckQuestionCard({ question, quizId, studentId, onOpenSource, onRefres
               disabled={busy}
             >
               <span className="option-letter">{opt.id}</span>
-              <span>{opt.text}</span>
+              <span><MathText text={opt.text} /></span>
             </button>
           ))}
         </div>
       )}
       {!result && question.type === 'short' && (
-        <ShortAnswerField value={answer} onChange={setAnswer} onTranscript={(t) => setAnswer((v) => `${v} ${t}`.trim())} disabled={busy} placeholder="Answer in a sentence or two…" />
+        <ShortAnswerField value={answer} onChange={setAnswer} onTranscript={(t) => setAnswer((v) => `${v}${v ? ' ' : ''}${t}`)} disabled={busy} placeholder="Answer in a sentence or two…" />
       )}
       {!result && question.type === 'numerical' && (
         <NumericFields parts={parts} onChange={setParts} expectedUnit={question.unit} disabled={busy} />
@@ -116,22 +116,21 @@ function CheckQuestionCard({ question, quizId, studentId, onOpenSource, onRefres
 
       {result && result.feedback[0] && (() => {
         const fb = result.feedback[0]
-        const change = result.mastery_changes[0]
+        const full = fb.score >= 0.999
+        const partial = !full && fb.score > 0
         return (
-          <div className={`check-result ${fb.correct ? 'is-correct' : 'is-wrong'}`}>
+          <div className={`check-result ${full ? 'is-correct' : 'is-wrong'}`}>
             <div className="check-result-title">
-              {fb.correct ? <CheckCircle2 size={18} /> : <XCircle size={18} />}
-              <strong>{fb.correct ? 'Nice — that’s correct.' : 'Not quite yet.'}</strong>
-              {!fb.correct && <span className="correct-answer">Answer: {displayCorrectAnswer(fb.correct_answer, question)}</span>}
+              {full ? <CheckCircle2 size={18} /> : <XCircle size={18} />}
+              <strong>{full ? 'Correct' : partial ? 'Partially correct' : 'Incorrect'}</strong>
+              {!full && (
+                <span className="correct-answer">
+                  Answer: <MathText text={displayCorrectAnswer(fb.correct_answer, question)} />
+                </span>
+              )}
             </div>
-            {fb.misconception && <p className="misconception">{fb.misconception}</p>}
-            <p>{fb.explanation}</p>
-            {change && (
-              <div className="mini-mastery-change">
-                <span>{change.name}</span>
-                <strong>{Math.round(change.before * 100)}% → {Math.round(change.after * 100)}%</strong>
-              </div>
-            )}
+            {fb.misconception && <p className="misconception"><MathText text={fb.misconception} /></p>}
+            {fb.explanation && <p><MathText text={fb.explanation} /></p>}
             <CitationList citations={fb.citations} onOpenSource={onOpenSource} compact />
           </div>
         )
@@ -168,14 +167,14 @@ function RichAnswer({ content, citations, onOpenSource }: {
             )
           }
         }
-        return <span key={idx}>{part}</span>
+        return <MathText key={idx} text={part} />
       })}
     </div>
   )
 }
 
 export function AskTutor({ studentId, subjects, initialSubjectId, onOpenSource, onRefresh, notify }: AskTutorProps) {
-  const enrolled = subjects.filter((s) => s.enrolled)
+  const enrolled = subjects.filter((s) => s.enrolled && (s.status ?? 'active') === 'active')
   const defaultSubject = initialSubjectId || enrolled[0]?.subject_id || null
   const [subjectId, setSubjectId] = useState<string | null>(defaultSubject)
   const [messages, setMessages] = useState<ChatMessage[]>([])
@@ -302,10 +301,10 @@ export function AskTutor({ studentId, subjects, initialSubjectId, onOpenSource, 
       <div className="chat-scroll">
         {messages.length === 0 && (
           <div className="chat-empty">
-            <div className="chat-empty-mark"><Sparkles size={25} /></div>
-            <h3>Ask from your course, not the whole internet.</h3>
+            <div className="chat-empty-mark"><MessageCircle size={22} /></div>
+            <h3>Ask from your course material</h3>
             <p>
-              I’ll answer using your uploaded material and show exactly where it came from. When the material doesn’t cover something, I’ll say so.
+              Answers use your uploaded material and show where they come from. If the material doesn’t cover something, I’ll say so.
             </p>
             <div className="suggestion-grid">
               {suggestions.map((s) => (
@@ -319,7 +318,7 @@ export function AskTutor({ studentId, subjects, initialSubjectId, onOpenSource, 
 
         {messages.map((m) => (
           <article key={m.id} className={`chat-row ${m.role} ${m.error ? 'is-error' : ''}`}>
-            {m.role === 'assistant' && <div className="avatar assistant-avatar"><Sparkles size={16} /></div>}
+            {m.role === 'assistant' && <div className="avatar assistant-avatar"><MessageCircle size={15} /></div>}
             <div className="chat-bubble">
               {m.role === 'user' && m.imageUrl && (
                 <img className="chat-upload-image" src={m.imageUrl} alt="Student upload" />
@@ -340,7 +339,7 @@ export function AskTutor({ studentId, subjects, initialSubjectId, onOpenSource, 
                     <div className="concept-tags">
                       {m.concepts.map((c) => (
                         <span key={c.concept_id} className="concept-tag">
-                          {c.name}{c.mastery != null ? ` · ${Math.round(c.mastery * 100)}%` : ''}
+                          {c.name}
                         </span>
                       ))}
                     </div>
@@ -350,7 +349,7 @@ export function AskTutor({ studentId, subjects, initialSubjectId, onOpenSource, 
                   )}
                   {m.checkQuestion && m.checkQuizId && (
                     <CheckQuestionCard
-                      question={m.checkQuestion} quizId={m.checkQuizId} studentId={studentId}
+                      question={m.checkQuestion} quizId={m.checkQuizId}
                       onOpenSource={onOpenSource} onRefresh={onRefresh} notify={notify}
                     />
                   )}
@@ -402,7 +401,7 @@ export function AskTutor({ studentId, subjects, initialSubjectId, onOpenSource, 
         </div>
         {imageError && <p className="field-error">{imageError}</p>}
         <p className="composer-hint">
-          Grounded in your course. Voice and image inputs are optional. {subject ? `Scope: ${subject.name}` : 'Scope: all subjects'}
+          Grounded in your course. {subject ? `Scope: ${subject.name}` : 'Scope: all active subjects'}
         </p>
       </div>
     </div>

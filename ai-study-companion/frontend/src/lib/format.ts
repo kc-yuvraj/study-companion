@@ -1,6 +1,6 @@
 import type { Citation } from '../types'
 
-export function pct(value: number | null | undefined, digits = 0): string {
+export function pct(value: number | null | undefined): string {
   if (value == null || Number.isNaN(value)) return '—'
   return `${Math.round(value * 100)}%`
 }
@@ -14,6 +14,7 @@ export function locationLabel(location: Record<string, number | string> | undefi
   if (!location) return 'source'
   if ('page' in location) return `Page ${location.page}`
   if ('slide' in location) return `Slide ${location.slide}`
+  if ('image' in location) return `Image ${location.image}`
   if ('start' in location && 'end' in location) return `${location.start}s–${location.end}s`
   if ('start' in location) return `At ${location.start}s`
   return 'Source'

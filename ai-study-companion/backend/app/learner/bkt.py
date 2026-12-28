@@ -44,6 +44,14 @@ def bkt_update(
     posterior = (num / denom) if denom > 0 else p
     p_new = posterior + (1.0 - posterior) * learn
 
+    # Smoothly cap the movement from a single interaction so one good answer
+    # cannot jump mastery from ~29% to ~90%. tanh preserves ordering between
+    # stronger/weaker evidence while keeping |delta| strictly below the cap.
+    max_delta = max(0.0, float(settings.BKT_MAX_DELTA))
+    raw_delta = p_new - p
+    if max_delta > 0 and raw_delta != 0:
+        p_new = p + max_delta * math.tanh(raw_delta / max_delta)
+
     # Clamp to [0.02, 0.98] to prevent probability freeze
     return max(0.02, min(0.98, p_new))
 

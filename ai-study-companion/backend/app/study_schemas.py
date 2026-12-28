@@ -85,10 +85,15 @@ class ActivityCreate(BaseModel):
 
 
 class SubjectSettingIn(BaseModel):
-    subject_id: str
+    subject_id: Optional[str] = None
+    name: Optional[str] = None            # display name; used to create or match a subject
     exam_date: Optional[date] = None
     priority: float = 1.0
     daily_minutes: int = 45
+
+
+class SubjectStatusIn(BaseModel):
+    status: Literal["active", "completed"]
 
 
 class StudentUpdateIn(BaseModel):
@@ -129,6 +134,7 @@ class TeachMePlanOut(BaseModel):
     skipped: int = 0
     total: int = 0
     current_step: Optional[TeachMeStepOut] = None
+    remaining_concept_ids: list[str] = []
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
 

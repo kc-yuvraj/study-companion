@@ -5,10 +5,16 @@ import base64
 
 from fastapi.testclient import TestClient
 
-from app.assessment.grade import grade_answer
+from app import db
+from app.assessment import grade as grade_module
+from app.assessment.grade import _GradePoint, grade_answer
+from app.config import settings
+from app.ingestion.common import load_chunks
 from app.main import app
 from app.retrieval.search import retrieve
 from app.schemas import QuestionFull
+from app.services import teach_back as teach_back_module
+from app.services.planner import _topo_weak_first
 
 
 def _new_student(client: TestClient, name: str = "Test Student") -> str:
@@ -40,6 +46,39 @@ def test_numerical_unit_grading():
     assert score == 0.0 and correct is False
     score, correct, _ = grade_answer(q, "4.0 x 10^2 J")
     assert score == 1.0 and correct is True
+
+
+def test_quiz_grading_failure_returns_502_without_submitting(monkeypatch):
+    with TestClient(app) as c:
+        sid = _new_student(c, "Grading Failure")
+        _enroll(c, sid, ("thermodynamics",))
+        r = c.post("/quiz", json={
+            "student_id": sid, "subject_id": "thermodynamics", "n_questions": 1,
+            "types": ["short"], "mode": "practice",
+        })
+        assert r.status_code == 200, r.text
+        quiz = r.json()
+        assert quiz["questions"], "expected at least one short question"
+        qid = quiz["questions"][0]["id"]
+
+        monkeypatch.setattr(grade_module, "llm_available", lambda role="gen": True)
+        def boom(*args, **kwargs):
+            raise RuntimeError("provider down")
+        monkeypatch.setattr(grade_module, "chat_json", boom)
+        resp = c.post(f"/quiz/{quiz['quiz_id']}/submit", json={"answers": [{
+            "question_id": qid,
+            "answer": "Entropy is a measure of energy dispersal among microstates in an isolated system.",
+        }]})
+        assert resp.status_code == 502
+        assert "not submitted" in resp.json()["detail"].lower()
+
+        # Provider recovery: the same quiz can be submitted because the failure wrote nothing.
+        monkeypatch.setattr(grade_module, "llm_available", lambda role="gen": False)
+        retry = c.post(f"/quiz/{quiz['quiz_id']}/submit", json={"answers": [{
+            "question_id": qid,
+            "answer": "Entropy is a measure of energy dispersal among microstates in an isolated system.",
+        }]})
+        assert retry.status_code == 200, retry.text
 
 
 def test_short_answer_offline_rubric_grading():
@@ -197,9 +236,67 @@ def test_dashboard_uses_prerequisite_and_returns_mode():
         assert r.status_code == 200
         d = r.json()
         assert d["next_action"]["concept_id"] == "thermo__entropy"
-        assert d["backlog_count"] >= 1
+        assert d["backlog_count"] == 0
         assert d["online_mode"]["mode"] in ("demo", "live")
         assert any(w["weak_prerequisites"] for w in d["weak_concepts"])
+        # The old fake seeded backlog item must not exist.
+        assert c.get("/backlog/s_demo").json() == []
+
+
+def test_custom_subject_can_be_added_by_name():
+    with TestClient(app) as c:
+        sid = _new_student(c, "Custom Subject")
+        r = c.post(f"/students/{sid}/subjects", json={"name": "Organic Chemistry", "exam_date": "2026-12-30"})
+        assert r.status_code == 200, r.text
+        subs = r.json()
+        custom = next((s for s in subs if s["subject_id"] == "organic_chemistry"), None)
+        assert custom and custom["enrolled"] is True and custom["status"] == "active"
+        assert custom["name"] == "Organic Chemistry"
+        assert any(s["subject_id"] == "organic_chemistry" for s in c.get(f"/dashboard/{sid}").json()["subjects"])
+
+
+def test_subject_status_lifecycle_hides_and_restores():
+    with TestClient(app) as c:
+        sid = _new_student(c, "Subject Lifecycle")
+        _enroll(c, sid, ("thermodynamics", "calculus"))
+        dash = c.get(f"/dashboard/{sid}").json()
+        assert {s["subject_id"] for s in dash["subjects"]} == {"thermodynamics", "calculus"}
+
+        # Complete thermodynamics: disappears from dashboard/plan but stays enrolled.
+        r = c.patch(f"/students/{sid}/subjects/thermodynamics", json={"status": "completed"})
+        assert r.status_code == 200, r.text
+        subs = r.json()
+        thermo = next(s for s in subs if s["subject_id"] == "thermodynamics")
+        assert thermo["enrolled"] is True and thermo["status"] == "completed"
+        dash2 = c.get(f"/dashboard/{sid}").json()
+        assert [s["subject_id"] for s in dash2["subjects"]] == ["calculus"]
+        assert dash2["next_action"].get("subject_id") != "thermodynamics"
+        plan = c.get(f"/plan/{sid}").json()
+        assert all(s["subject_id"] != "thermodynamics" for s in plan["subjects"])
+        assert all(i["subject_id"] != "thermodynamics" for d in plan["days"] for i in d["items"])
+
+        # Reactivate: returns with progress/history intact.
+        r = c.patch(f"/students/{sid}/subjects/thermodynamics", json={"status": "active"})
+        assert r.status_code == 200, r.text
+        assert any(s["subject_id"] == "thermodynamics" and s["status"] == "active" for s in r.json())
+        assert any(s["subject_id"] == "thermodynamics" for s in c.get(f"/dashboard/{sid}").json()["subjects"])
+
+        # Unknown subject status update -> 404.
+        r = c.patch(f"/students/{sid}/subjects/does_not_exist", json={"status": "completed"})
+        assert r.status_code == 404
+
+
+def test_completed_subjects_do_not_create_next_action_when_none_active():
+    with TestClient(app) as c:
+        sid = _new_student(c, "No Active Subjects")
+        _enroll(c, sid, ("thermodynamics",))
+        assert c.patch(f"/students/{sid}/subjects/thermodynamics", json={"status": "completed"}).status_code == 200
+        dash = c.get(f"/dashboard/{sid}").json()
+        assert dash["subjects"] == []
+        assert dash["next_action"]["type"] == "manage_subjects"
+        plan = c.get(f"/plan/{sid}").json()
+        assert plan["days"] == []
+        assert plan["horizon_days"] == 0
 
 
 def test_vision_and_voice_unavailable_messages():
@@ -231,3 +328,202 @@ def test_vision_and_voice_unavailable_messages():
                    data={"student_id": sid})
         assert r.status_code == 503
         assert "VISION_API_KEY" in r.json()["detail"]
+
+
+def test_ingest_accepts_subject_id_and_merges_library():
+    import pymupdf
+
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text(
+        (72, 72),
+        "Le Chatelier's principle describes how a system at equilibrium responds to change. "
+        "If a reaction mixture is heated, the equilibrium shifts in the endothermic direction. "
+        "If the pressure is increased, the equilibrium shifts toward the side with fewer gas molecules. "
+        "Removing a product also causes the reaction to shift toward the products.",
+        fontsize=11,
+    )
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    with TestClient(app) as c:
+        before = len(c.get("/library").json())
+        r = c.post(
+            "/ingest",
+            files={"file": ("le_chatelier_notes.pdf", pdf_bytes, "application/pdf")},
+            data={"subject_id": "Organic Chemistry"},
+        )
+        assert r.status_code == 200, r.text
+        job_id = r.json()["job_id"]
+        job = c.get(f"/ingest/{job_id}").json()
+        assert job["status"] == "done", job
+        # New file was merged into the library rather than replacing existing entries.
+        lib = c.get("/library").json()
+        assert len(lib) == before + 1
+        entry = next(f for f in lib if f["source"] == "le_chatelier_notes.pdf")
+        assert entry["subject_id"] == "organic_chemistry"
+        assert entry["n_chunks"] >= 1
+        # A newly uploaded subject gets concepts/graph nodes so Today, Teach Me,
+        # Teach Back and Concept Map are usable without manual seeding.
+        uploaded_chunks = [
+            ch for ch in load_chunks(settings.CHUNKS_PATH)
+            if ch.subject_id == "organic_chemistry" and ch.source.endswith("le_chatelier_notes.pdf")
+        ]
+        assert uploaded_chunks and all(ch.concept_ids for ch in uploaded_chunks)
+        graph = c.get("/graph", params={"subject_id": "organic_chemistry"}).json()
+        assert graph["nodes"], graph
+        assert graph["nodes"][0]["name"].strip()
+
+
+def test_ingest_same_filename_two_subjects_is_isolated():
+    import pymupdf
+
+    def make_pdf(text: str) -> bytes:
+        doc = pymupdf.open()
+        page = doc.new_page()
+        page.insert_text((72, 72), text, fontsize=11)
+        data = doc.tobytes()
+        doc.close()
+        return data
+
+    with TestClient(app) as c:
+        for subject, text in [
+            ("Physics Alpha", "Momentum is mass times velocity and is conserved in isolated collisions."),
+            ("Chemistry Beta", "A catalyst speeds up a reaction without being consumed in the process."),
+        ]:
+            r = c.post(
+                "/ingest",
+                files={"file": ("notes.pdf", make_pdf(text), "application/pdf")},
+                data={"subject_id": subject},
+            )
+            assert r.status_code == 200, r.text
+            job = c.get(f"/ingest/{r.json()['job_id']}").json()
+            assert job["status"] == "done", job
+
+        lib = c.get("/library").json()
+        alpha = [f for f in lib if f["subject_id"] == "physics_alpha" and f["source"] == "notes.pdf"]
+        beta = [f for f in lib if f["subject_id"] == "chemistry_beta" and f["source"] == "notes.pdf"]
+        assert len(alpha) == 1 and len(beta) == 1
+        chunks = load_chunks(settings.CHUNKS_PATH)
+        alpha_chunks = [c for c in chunks if c.subject_id == "physics_alpha"]
+        beta_chunks = [c for c in chunks if c.subject_id == "chemistry_beta"]
+        assert alpha_chunks and beta_chunks
+        assert all(c.source == "physics_alpha/notes.pdf" for c in alpha_chunks)
+        assert all(c.source == "chemistry_beta/notes.pdf" for c in beta_chunks)
+        assert any("momentum" in c.text.lower() for c in alpha_chunks)
+        assert any("catalyst" in c.text.lower() for c in beta_chunks)
+        assert (settings.UPLOAD_DIR / "physics_alpha" / "notes.pdf").exists()
+        assert (settings.UPLOAD_DIR / "chemistry_beta" / "notes.pdf").exists()
+
+
+def test_ingest_reupload_replaces_old_chunks():
+    import pymupdf
+
+    def make_pdf(text: str) -> bytes:
+        doc = pymupdf.open()
+        page = doc.new_page()
+        page.insert_text((72, 72), text, fontsize=11)
+        data = doc.tobytes()
+        doc.close()
+        return data
+
+    with TestClient(app) as c:
+        old_text = "Old lesson content about photosynthesis and chlorophyll in green plants."
+        new_text = "New lesson content about cellular respiration and mitochondria producing ATP."
+        r = c.post("/ingest", files={"file": ("bio.pdf", make_pdf(old_text), "application/pdf")},
+                   data={"subject_id": "Biology Refresh"})
+        assert c.get(f"/ingest/{r.json()['job_id']}").json()["status"] == "done"
+        assert any("photosynthesis" in ch.text.lower() for ch in load_chunks(settings.CHUNKS_PATH)
+                   if ch.subject_id == "biology_refresh")
+        r = c.post("/ingest", files={"file": ("bio.pdf", make_pdf(new_text), "application/pdf")},
+                   data={"subject_id": "Biology Refresh"})
+        assert c.get(f"/ingest/{r.json()['job_id']}").json()["status"] == "done"
+        refreshed = [ch for ch in load_chunks(settings.CHUNKS_PATH) if ch.subject_id == "biology_refresh"]
+        assert refreshed
+        assert all("photosynthesis" not in ch.text.lower() for ch in refreshed)
+        assert any("mitochondria" in ch.text.lower() for ch in refreshed)
+
+
+def test_planner_scc_cycle_breaking_keeps_concept_ids(monkeypatch):
+    import networkx as nx
+
+    def fail_condensation(*args, **kwargs):
+        raise AssertionError("planner must not call nx.condensation with mismatched node ids")
+
+    monkeypatch.setattr(nx, "condensation", fail_condensation)
+    concepts = {cid: {"name": cid.title()} for cid in ("alpha", "beta", "gamma", "delta")}
+    graph = {"edges": [["alpha", "beta"], ["beta", "alpha"], ["alpha", "gamma"]]}
+    order = _topo_weak_first(concepts, graph, {cid: 0.3 for cid in concepts})
+    assert set(order) == set(concepts)
+    assert order.index("alpha") < order.index("gamma")
+
+
+def test_teach_back_rejects_junk_without_streak_activity():
+    with TestClient(app) as c:
+        sid = _new_student(c, "Teach Back Junk")
+        _enroll(c, sid, ("thermodynamics",))
+        r = c.post("/teach-back/evaluate", json={
+            "student_id": sid, "concept_id": "thermo__entropy", "explanation": "bcdf ghjk lmnq",
+        })
+        assert r.status_code == 422
+        assert "clear explanation" in r.json()["detail"].lower()
+        assert db.get_recent_activity(sid) == []
+
+
+def test_teach_back_live_verifies_quotes_and_uses_gen(monkeypatch):
+    fake_lesson = {
+        "title": "Entropy",
+        "summary": "",
+        "key_points": [
+            {"label": "Energy dispersal", "keywords": ["entropy"]},
+            {"label": "Second law", "keywords": ["isolated"]},
+        ],
+        "follow_up": "Why does total entropy increase?",
+        "follow_up_keywords": ["entropy"],
+    }
+    calls: dict[str, str] = {}
+
+    def fake_chat_json(prompt, model_cls, role="gen", **kwargs):
+        calls["role"] = role
+        return teach_back_module._TeachBackLLM(
+            points=[
+                _GradePoint(present=1, quote="energy is dispersed"),
+                _GradePoint(present=1, quote="entropy always decreases"),  # not in answer
+            ],
+            strengths=["Mentions energy dispersal."],
+            gaps=["Second law not stated."],
+            follow_up="Why does total entropy increase?",
+        )
+
+    monkeypatch.setattr(teach_back_module, "llm_available", lambda role="gen": True)
+    monkeypatch.setattr(teach_back_module, "chat_json", fake_chat_json)
+    monkeypatch.setattr(teach_back_module, "_lesson_or_default", lambda *_: fake_lesson)
+    with TestClient(app) as c:
+        sid = _new_student(c, "Teach Back Live")
+        _enroll(c, sid, ("thermodynamics",))
+        r = c.post("/teach-back/evaluate", json={
+            "student_id": sid, "concept_id": "thermo__entropy",
+            "explanation": "Energy is dispersed among more arrangements in the system.",
+        })
+        assert r.status_code == 200, r.text
+        assert calls["role"] == "gen"
+        # Only the verbatim supported point counts, not the LLM's unsupported claim.
+        assert r.json()["rubric_coverage"] == 0.5
+        assert r.json()["evaluation_mode"] == "live_llm"
+
+
+def test_teach_back_llm_failure_returns_502_without_activity(monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("provider down")
+
+    monkeypatch.setattr(teach_back_module, "llm_available", lambda role="gen": True)
+    monkeypatch.setattr(teach_back_module, "chat_json", boom)
+    with TestClient(app) as c:
+        sid = _new_student(c, "Teach Back Outage")
+        _enroll(c, sid, ("thermodynamics",))
+        r = c.post("/teach-back/evaluate", json={
+            "student_id": sid, "concept_id": "thermo__entropy",
+            "explanation": "Entropy is a measure of how energy is dispersed in a system.",
+        })
+        assert r.status_code == 502
+        assert db.get_recent_activity(sid) == []

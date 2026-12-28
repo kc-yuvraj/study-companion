@@ -12,7 +12,7 @@ from app.schemas import QuizCreate, QuizOut, SubmitIn, SubmitOut, Report
 from app import db
 from app.assessment.select import build_quiz
 from app.assessment.report import build_report
-from app.assessment.grade import grade_answer
+from app.assessment.grade import GradingServiceError, grade_answer
 from app.learner import profile as learner_profile
 from app.retrieval.index import get_index
 
@@ -46,38 +46,56 @@ async def submit_quiz(quiz_id: str, body: SubmitIn) -> SubmitOut:
     student_id = quiz["student_id"]
     answer_map = {a.question_id: a for a in body.answers}
 
-    from app.schemas import FeedbackItem, MasteryChange, SubmitOut, Citation
+    from app.schemas import FeedbackItem, Citation
+    from app.retrieval.answer import _open_url
 
+    # Phase 1: grade everything first. If an LLM grading call fails, abort with 502
+    # BEFORE writing attempts/mastery so the student can retry safely.
+    graded: list[dict] = []
+    try:
+        for qid in quiz["question_ids"]:
+            q = db.get_question(qid)
+            if q is None:
+                continue
+            ans_in = answer_map.get(qid)
+            student_answer = ans_in.answer if ans_in else ""
+            time_taken = ans_in.time_taken_s if ans_in else None
+            score, correct, misconception = grade_answer(q, student_answer)
+            graded.append({
+                "q": q, "qid": qid, "answer": student_answer, "time_taken": time_taken,
+                "score": score, "correct": correct, "misconception": misconception,
+            })
+    except GradingServiceError as exc:
+        logger.warning("Quiz %s grading failed for student %s: %s", quiz_id, student_id, exc)
+        raise HTTPException(
+            status_code=502,
+            detail="Short-answer grading failed. Your answers were not submitted — please try again.",
+        ) from exc
+
+    # Phase 2: only now record attempts and build feedback.
     feedback_items: list[FeedbackItem] = []
     results_for_bkt: list[dict] = []
     n_correct = 0
     total_score = 0.0
 
-    for qid in quiz["question_ids"]:
-        q = db.get_question(qid)
-        if q is None:
-            continue
-        ans_in = answer_map.get(qid)
-        student_answer = ans_in.answer if ans_in else ""
-        time_taken = ans_in.time_taken_s if ans_in else None
-
-        score, correct, misconception = grade_answer(q, student_answer)
-        if correct:
+    for item in graded:
+        q = item["q"]
+        qid = item["qid"]
+        score, correct, misconception = item["score"], item["correct"], item["misconception"]
+        student_answer, time_taken = item["answer"], item["time_taken"]
+        if score >= 0.999:
             n_correct += 1
         total_score += score
 
-        # Build citations from source_chunk_ids
         citations: list[Citation] = []
         for n_idx, cid in enumerate(q.source_chunk_ids[:3], start=1):
             chunk = index.get_chunk(cid)
             if chunk is None:
                 continue
-            from app.retrieval.answer import _open_url
-            snippet = chunk.text[:220]
             citations.append(Citation(
                 n=n_idx, chunk_id=cid, source=chunk.source,
                 source_title=chunk.source_title, type=chunk.type,
-                location=chunk.location, snippet=snippet,
+                location=chunk.location, snippet=chunk.text[:220],
                 open_url=_open_url(chunk),
                 image_url=f"/media/{chunk.image_path}" if chunk.image_path else None,
             ))
@@ -101,7 +119,7 @@ async def submit_quiz(quiz_id: str, body: SubmitIn) -> SubmitOut:
             "question_id": qid, "concept_ids": q.concept_ids,
             "correct": correct, "score": score,
             "answer": student_answer, "time_taken_s": time_taken,
-            "type": q.type,
+            "type": q.type, "qtype": q.type,
         })
 
     # Update mastery

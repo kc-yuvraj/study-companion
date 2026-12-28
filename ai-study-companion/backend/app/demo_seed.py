@@ -172,16 +172,18 @@ def _seed_student_settings() -> None:
                 occurred_on=(today - timedelta(days=offset)).isoformat(),
             )
 
-        # One historical backlog item makes the feature discoverable.
-        db.create_backlog_item(
-            DEMO_STUDENT_ID,
-            activity_type="teach_back",
-            title="Teach It Back: Chain Rule",
-            subject_id="calculus",
-            concept_id="calc__chain",
-            reason="Skipped during yesterday's Calculus session",
-            priority=1.4,
+        # No demo backlog items are seeded; backlog is populated only by real skips.
+
+    # Remove the old demo-only seeded backlog row if it is still sitting in a runtime DB.
+    try:
+        conn = db._get_conn()
+        conn.execute(
+            "DELETE FROM backlog_items WHERE student_id=? AND title=? AND reason=? AND status='open'",
+            (DEMO_STUDENT_ID, "Teach It Back: Chain Rule", "Skipped during yesterday's Calculus session"),
         )
+        conn.commit()
+    except Exception:
+        logger.debug("No legacy seeded backlog item to clean", exc_info=True)
 
 
 def ensure_demo_ready() -> None:

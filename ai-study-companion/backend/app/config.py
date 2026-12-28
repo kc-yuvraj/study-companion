@@ -59,6 +59,18 @@ class Settings(BaseSettings):
     NVIDIA_DISABLE_THINKING: bool = True
 
     # ------------------------------------------------------------------ #
+    # Uploads / CORS
+    # ------------------------------------------------------------------ #
+    MAX_UPLOAD_MB: int = 25
+    MAX_UPLOAD_FILES: int = 10
+    CORS_ORIGINS: list[str] = [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:4173",
+        "http://127.0.0.1:4173",
+    ]
+
+    # ------------------------------------------------------------------ #
     # Chunking
     # ------------------------------------------------------------------ #
     CHUNK_MAX_WORDS: int = 300
@@ -72,6 +84,7 @@ class Settings(BaseSettings):
     FRAME_STEP_S: int = 2
     FRAME_DIFF_THRESH: int = 12
     MAX_FRAMES_PER_VIDEO: int = 60
+    VISION_MAX_WORKERS: int = 3
 
     # ------------------------------------------------------------------ #
     # Retrieval

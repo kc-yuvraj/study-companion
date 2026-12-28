@@ -9,6 +9,16 @@ interface SourceModalProps {
   onClose: () => void
 }
 
+function openButtonLabel(fileName?: string | null, type?: string | null): string {
+  const ext = (fileName || '').toLowerCase().split('?')[0].split('.').pop() || ''
+  const t = (type || '').toLowerCase()
+  if (['pptx', 'ppt'].includes(ext) || t.includes('slide')) return 'Open slides'
+  if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'].includes(ext) || t === 'image' || t === 'figure') return 'Open image'
+  if (['mp4', 'webm', 'mov', 'mkv', 'm4v'].includes(ext) || t === 'video') return 'Open video'
+  if (ext === 'pdf' || t === 'pdf') return 'Open PDF'
+  return 'Open file'
+}
+
 export function SourceModal({ citation, onClose }: SourceModalProps) {
   const [source, setSource] = useState<SourceData | null>(null)
   const [failed, setFailed] = useState(false)
@@ -31,6 +41,10 @@ export function SourceModal({ citation, onClose }: SourceModalProps) {
 
   const image = source?.image_url || citation.image_url
   const openUrl = source?.open_url || citation.open_url
+  const openLabel = openButtonLabel(
+    source?.chunk.source || citation.source || citation.source_title,
+    source?.chunk.type || citation.type,
+  )
 
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Original source" onMouseDown={onClose}>
@@ -43,7 +57,7 @@ export function SourceModal({ citation, onClose }: SourceModalProps) {
           </div>
           <div className="source-modal-actions">
             <a className="btn btn-ghost btn-sm" href={assetUrl(openUrl)} target="_blank" rel="noreferrer">
-              Open PDF <ExternalLink size={14} />
+              {openLabel} <ExternalLink size={14} />
             </a>
             <button className="icon-button" onClick={onClose} aria-label="Close source"><X size={19} /></button>
           </div>

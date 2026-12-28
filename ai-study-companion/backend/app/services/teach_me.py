@@ -8,7 +8,7 @@ import networkx as nx
 
 from app import db
 from app.retrieval.index import get_index
-from app.services.catalog import catalog_map, subject_display
+from app.services.catalog import catalog_map, days_to_exam, student_subject_names, subject_display
 from app.study_schemas import TeachMePlanCreate, TeachMePlanOut, TeachMeStepOut
 
 STEP_MINUTES = {"lesson": 8, "quiz": 6, "teach_back": 8, "review": 4}
@@ -109,7 +109,12 @@ def build_teach_plan(req: TeachMePlanCreate) -> TeachMePlanOut:
     def subj_rank(sid: str) -> float:
         meta = cat.get(sid, {})
         setting = subject_meta.get(sid, {})
-        return float(setting.get("priority", meta.get("priority", 1.0)))
+        priority = float(setting.get("priority", meta.get("priority", 1.0)))
+        exam_date = setting.get("exam_date") or meta.get("exam_date")
+        dte = days_to_exam(exam_date)
+        # Mirror planner urgency: sooner exams get a larger factor; no exam date is neutral.
+        exam_factor = 1.0 / (1.0 + max(0, dte if dte is not None else 30))
+        return priority * (0.6 + exam_factor)
     subject_order = sorted(per_subject.keys(), key=subj_rank, reverse=True)
     cursors = {sid: 0 for sid in subject_order}
     while any(cursors[sid] < len(per_subject[sid]) for sid in subject_order):
@@ -151,6 +156,7 @@ def serialize_plan(plan_id: str, student_id: str) -> TeachMePlanOut:
         raise ValueError("Teach Me plan not found")
     index = get_index()
     cat = catalog_map()
+    display_names = student_subject_names(student_id)
     steps_out: list[TeachMeStepOut] = []
     for st in plan["steps"]:
         cdata = index.concepts.get(st["concept_id"], {})
@@ -163,7 +169,7 @@ def serialize_plan(plan_id: str, student_id: str) -> TeachMePlanOut:
             concept_id=st["concept_id"],
             concept_name=cdata.get("name", st["concept_id"]),
             subject_id=sid,
-            subject_name=meta.get("name", sid),
+            subject_name=display_names.get(sid) or meta.get("name", sid),
             color=meta.get("color", "#315c4c"),
             title=st["title"] or st["step_type"].replace("_", " ").title(),
             status=st["status"],

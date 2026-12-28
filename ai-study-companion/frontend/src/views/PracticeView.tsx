@@ -7,6 +7,7 @@ import type { Citation, QuestionPublic, SubjectSummary, ViewName } from '../type
 import { QuizRunner } from '../components/QuizRunner'
 import { Flashcards } from '../components/Flashcards'
 import { ConceptMap } from '../components/ConceptMap'
+import { QUIZ_LENGTH_OPTIONS, usePreferences } from '../lib/preferences'
 
 interface PracticeViewProps {
   studentId: string
@@ -14,6 +15,7 @@ interface PracticeViewProps {
   onOpenSource: (citation: Citation) => void
   onRefresh: () => void | Promise<void>
   onGo: (view: ViewName) => void
+  onTeachMe: (conceptId: string) => void
   onTeachBack: (conceptId?: string) => void
   onOpenSubjects: () => void
   notify: (message: string) => void
@@ -29,17 +31,26 @@ const MODES: { id: QuizMode; title: string; description: string; icon: React.Rea
 ]
 
 export function PracticeView({
-  studentId, subjects, onOpenSource, onRefresh, onGo, onTeachBack, onOpenSubjects, notify,
+  studentId, subjects, onOpenSource, onRefresh, onGo, onTeachMe, onTeachBack, onOpenSubjects, notify,
 }: PracticeViewProps) {
   const active = useMemo(
     () => subjects.filter((s) => s.enrolled && (s.status ?? 'active') === 'active'),
     [subjects],
   )
+  const [prefs] = usePreferences()
   const [tab, setTab] = useState<PracticeTab>('quizzes')
   const [phase, setPhase] = useState<'setup' | 'running'>('setup')
   const [subjectId, setSubjectId] = useState<string>(active[0]?.subject_id || '')
   const [mode, setMode] = useState<QuizMode>('weakness')
-  const [count, setCount] = useState(5)
+  const [count, setCount] = useState(() => prefs.quizLength)
+  const quizLengths = useMemo(
+    () => Array.from(new Set([...QUIZ_LENGTH_OPTIONS, count])).sort((a, b) => a - b),
+    [count],
+  )
+
+  useEffect(() => {
+    setCount(prefs.quizLength)
+  }, [prefs.quizLength])
   const [starting, setStarting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [quiz, setQuiz] = useState<{ quizId: string; questions: QuestionPublic[] } | null>(null)
@@ -109,7 +120,6 @@ export function PracticeView({
     <div className="view practice-view">
       <header className="view-heading">
         <div>
-          <p className="kicker">Practice</p>
           <h1>Practice</h1>
           <p className="lede">Short quizzes, flashcards, and the concept map for your active subjects.</p>
         </div>
@@ -173,7 +183,7 @@ export function PracticeView({
                       <span className="subject-dot" />
                       <div>
                         <strong>{s.name}</strong>
-                        <span>{s.n_concepts} concepts · {s.n_chunks} indexed chunks</span>
+                        <span>{s.n_concepts} concepts · {s.n_chunks} note{s.n_chunks === 1 ? '' : 's'} indexed</span>
                       </div>
                     </button>
                   ))}
@@ -199,7 +209,7 @@ export function PracticeView({
                 </div>
                 <div className="count-row">
                   <span className="kicker">Length</span>
-                  {[3, 5, 8].map((n) => (
+                  {quizLengths.map((n) => (
                     <button key={n} type="button" className={`count-chip ${count === n ? 'is-active' : ''}`} onClick={() => setCount(n)}>
                       {n} questions
                     </button>
@@ -233,8 +243,10 @@ export function PracticeView({
         <ConceptMap
           studentId={studentId}
           subjects={subjects}
+          onTeachMe={onTeachMe}
           onTeachBack={onTeachBack}
           onOpenSubjects={onOpenSubjects}
+          notify={notify}
         />
       )}
     </div>

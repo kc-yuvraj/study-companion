@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.schemas import Citation
 
@@ -93,7 +93,18 @@ class SubjectSettingIn(BaseModel):
 
 
 class SubjectStatusIn(BaseModel):
-    status: Literal["active", "completed"]
+    status: Optional[Literal["active", "completed"]] = None
+    name: Optional[str] = Field(default=None, max_length=120)
+
+    @field_validator("name")
+    @classmethod
+    def _clean_display_name(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Subject name cannot be empty.")
+        return cleaned
 
 
 class StudentUpdateIn(BaseModel):

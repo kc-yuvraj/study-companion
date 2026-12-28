@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Archive, CalendarClock, CheckCircle2, X } from 'lucide-react'
+import { BookOpen, CalendarClock, CheckCircle2, X } from 'lucide-react'
 import { api } from '../api'
 import type { BacklogItem } from '../types'
 
@@ -8,6 +8,7 @@ interface BacklogDrawerProps {
   items: BacklogItem[]
   onClose: () => void
   onResolved: (item: BacklogItem) => void | Promise<void>
+  onRevisit?: (item: BacklogItem) => void
   onError?: (message: string) => void
 }
 
@@ -20,7 +21,7 @@ const activityLabels: Record<string, string> = {
   prereq: 'Prerequisite boost',
 }
 
-export function BacklogDrawer({ open, items, onClose, onResolved, onError }: BacklogDrawerProps) {
+export function BacklogDrawer({ open, items, onClose, onResolved, onRevisit, onError }: BacklogDrawerProps) {
   const [busyId, setBusyId] = useState<number | null>(null)
 
   useEffect(() => {
@@ -49,7 +50,6 @@ export function BacklogDrawer({ open, items, onClose, onResolved, onError }: Bac
       <aside className="drawer" role="dialog" aria-modal="true" aria-label="Backlog" onMouseDown={(e) => e.stopPropagation()}>
         <header className="drawer-head">
           <div>
-            <p className="kicker"><Archive size={13} /> Backlog</p>
             <h2>Backlog <span className="count-pill">{items.length}</span></h2>
           </div>
           <button className="icon-button" onClick={onClose} aria-label="Close backlog"><X size={19} /></button>
@@ -79,14 +79,25 @@ export function BacklogDrawer({ open, items, onClose, onResolved, onError }: Bac
               {item.reason && <p className="backlog-reason">{item.reason}</p>}
               <div className="backlog-card-foot">
                 <span className="muted small"><CalendarClock size={13} /> Waiting for a review slot</span>
-                <button
-                  className="btn btn-ghost btn-sm"
-                  disabled={busyId === item.id}
-                  onClick={() => resolve(item)}
-                >
-                  <CheckCircle2 size={15} />
-                  {busyId === item.id ? 'Clearing…' : 'Mark cleared'}
-                </button>
+                <div className="backlog-card-actions">
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={busyId === item.id || !onRevisit}
+                    onClick={() => onRevisit?.(item)}
+                  >
+                    <BookOpen size={14} /> Revisit
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    disabled={busyId === item.id}
+                    onClick={() => resolve(item)}
+                  >
+                    <CheckCircle2 size={15} />
+                    {busyId === item.id ? 'Clearing…' : 'Mark cleared'}
+                  </button>
+                </div>
               </div>
             </article>
           ))}

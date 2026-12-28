@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import re
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal
 
@@ -19,6 +20,42 @@ from app.ingestion.figures import caption_image
 from app.schemas import Chunk
 
 logger = logging.getLogger(__name__)
+
+
+def _page_image_area_ratio(page) -> float:
+    """Approximate fraction of the page covered by embedded rects/images."""
+    try:
+        page_area = float(page.rect.width * page.rect.height)
+        if page_area <= 0:
+            return 0.0
+        area = 0.0
+        for info in page.get_image_info():
+            bbox = info.get("bbox") if isinstance(info, dict) else None
+            if bbox and len(bbox) == 4:
+                area += abs(float(bbox[2]) - float(bbox[0])) * abs(float(bbox[3]) - float(bbox[1]))
+        return min(1.0, area / page_area)
+    except Exception:
+        return 0.0
+
+
+def _visual_hint(page, word_count: int) -> str | None:
+    """Return a caption hint only for genuinely visual or low-text pages.
+
+    Text-heavy pages with a small logo/icon should stay text-only so we do not
+    spend a vision call on every page of a normal PDF.
+    """
+    if word_count < 40:
+        return "This page appears scanned or diagram-heavy. Please transcribe all text fully."
+    embedded = len(page.get_images(full=True))
+    drawings = len(page.get_drawings())
+    area_ratio = _page_image_area_ratio(page)
+    if word_count >= 120:
+        is_visual = area_ratio >= 0.18 or drawings >= 30 or embedded >= 4
+    else:
+        is_visual = area_ratio >= 0.12 or drawings >= 18 or embedded >= 2
+    if not is_visual:
+        return None
+    return "Focus on the diagram or figure; transcribe its labels and explain how its parts relate."
 
 
 def _split_text_into_chunks(text: str, max_words: int, overlap_words: int) -> list[str]:
@@ -89,6 +126,7 @@ def ingest_pdf(
     }
 
     chunks: list[Chunk] = []
+    visual_jobs: list[dict] = []
 
     for page_num in range(num_pages):
         page = doc[page_num]
@@ -139,31 +177,35 @@ def ingest_pdf(
                     )
                     chunks.append(c)
 
-        # 4. Detect visual pages for figure chunk creation
-        # Embedded images >= 1 or drawings > 20 or scanned text (< 40 words)
-        embedded_imgs = len(page.get_images(full=True))
-        drawings = len(page.get_drawings())
-        is_visual = (embedded_imgs >= 1) or (drawings > 20) or (word_count < 40)
-
-        if is_visual and page_img and page_img.exists():
-            hint = f"Page {page_idx} of {source_title}."
-            if word_count < 20:
-                hint += " This page appears scanned or diagram-heavy. Please transcribe all text fully."
-            try:
-                fig_chunk = caption_image(
-                    image_path=str(page_img),
-                    source=source_name,
-                    source_title=source_title,
-                    location=loc,
-                    hint=hint,
-                    subject_id=subject_id,
-                )
-                if fig_chunk is not None:
-                    chunks.append(fig_chunk)
-            except Exception as exc:
-                logger.warning("Failed captioning page %d: %s", page_idx, exc)
+        # 4. Queue captioning only for genuinely visual/diagram-heavy or low-text pages.
+        hint = _visual_hint(page, word_count)
+        if hint and page_img and page_img.exists():
+            visual_jobs.append({
+                "image_path": str(page_img),
+                "source": source_name,
+                "source_title": source_title,
+                "location": loc,
+                "hint": f"Page {page_idx} of {source_title}. {hint}",
+                "subject_id": subject_id,
+            })
 
     doc.close()
+
+    # Caption visual pages concurrently with a bounded worker pool.
+    if visual_jobs:
+        workers = max(1, min(int(settings.VISION_MAX_WORKERS), len(visual_jobs)))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pdf-vision") as pool:
+            futures = [pool.submit(caption_image, **job) for job in visual_jobs]
+            for job, future in zip(visual_jobs, futures):
+                try:
+                    fig_chunk = future.result()
+                    if fig_chunk is not None:
+                        chunks.append(fig_chunk)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed captioning page %s: %s", job["location"], exc,
+                    )
+
     logger.info("Ingested %s: %d chunks created", source_name, len(chunks))
     return chunks
 

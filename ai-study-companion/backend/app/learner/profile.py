@@ -156,10 +156,26 @@ def chat_signal(student_id: str, concept_ids: list[str]) -> None:
             )
 
 
-def get_concept_masteries(student_id: str, concept_ids: list[str]) -> dict[str, float]:
+def get_concept_masteries(
+    student_id: str,
+    concept_ids: list[str],
+    concept_topics: dict[str, str | None] | None = None,
+) -> dict[str, float]:
     """Compute effective mastery (with forgetting decay) for given concepts."""
     mastery_rows = db.get_mastery(student_id)
     student = db.get_student(student_id)
+
+    topics = concept_topics
+    if topics is None and concept_ids:
+        try:
+            from app.retrieval.index import get_index
+            all_concepts = get_index().concepts
+            topics = {
+                cid: (all_concepts.get(cid) or {}).get("topic")
+                for cid in concept_ids
+            }
+        except Exception:
+            topics = {}
 
     out: dict[str, float] = {}
     for cid in concept_ids:
@@ -172,7 +188,9 @@ def get_concept_masteries(student_id: str, concept_ids: list[str]) -> dict[str, 
             )
             out[cid] = round(eff, 3)
         else:
-            p_init = _p_init_for(student, None)
+            # Respect self-reported confidence for the concept's topic when untouched.
+            topic_id = (topics or {}).get(cid)
+            p_init = _p_init_for(student, topic_id)
             out[cid] = round(p_init, 3)
     return out
 

@@ -8,8 +8,9 @@ from __future__ import annotations
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import db
@@ -40,6 +41,11 @@ async def lifespan(app: FastAPI):
 
     logger.info("Initializing SQLite database...")
     db.init_db()
+    try:
+        from app.ingestion.concepts import cleanup_existing_concepts
+        cleanup_existing_concepts()
+    except Exception:
+        logger.warning("Startup concept cleanup failed; continuing with existing data", exc_info=True)
 
     logger.info("Loading knowledge base indices...")
     try:
@@ -71,10 +77,10 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS configuration for local development and frontend teammates
+# CORS configuration for explicit local development origins (wildcard is invalid with credentials).
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=list(settings.CORS_ORIGINS),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -89,9 +95,30 @@ app.include_router(ingest_router)
 app.include_router(study_router)
 app.include_router(vision_router)
 
-# Mount static file directories for PDF pages, video frames, and original uploads
+# Mount static file directories for PDF pages and video frames.
 app.mount("/media", StaticFiles(directory=str(settings.MEDIA_DIR)), name="media")
-app.mount("/files", StaticFiles(directory=str(settings.UPLOAD_DIR)), name="files")
+
+
+@app.get("/files/{file_path:path}")
+async def serve_upload_file(file_path: str) -> FileResponse:
+    """Serve original upload files while blocking staging/hidden files and path traversal."""
+    if not file_path or "\x00" in file_path or "\\" in file_path:
+        raise HTTPException(status_code=404, detail="File not found.")
+    parts = [part for part in file_path.split("/") if part]
+    if not parts or any(
+        part in (".", "..") or part.startswith("_") or part.startswith(".")
+        for part in parts
+    ):
+        raise HTTPException(status_code=404, detail="File not found.")
+    root = settings.UPLOAD_DIR.resolve()
+    try:
+        target = root.joinpath(*parts).resolve()
+        target.relative_to(root)
+    except (ValueError, OSError):
+        raise HTTPException(status_code=404, detail="File not found.") from None
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="File not found.")
+    return FileResponse(target)
 
 
 @app.get("/health")

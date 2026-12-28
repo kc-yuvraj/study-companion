@@ -30,7 +30,7 @@ export function LessonCard({
     let alive = true
     setLoading(true)
     setError(null)
-    api.getLesson(conceptId, studentId)
+    api.getLesson(conceptId, studentId, true)
       .then((res) => { if (alive) { setData(res); setLoading(false) } })
       .catch((err) => { if (alive) { setError(err instanceof Error ? err.message : 'Could not load lesson.'); setLoading(false) } })
     return () => { alive = false }
@@ -52,6 +52,9 @@ export function LessonCard({
   const { lesson } = data
   const firstCite = data.citations[0]
   const isReview = mode === 'review'
+  const examples = lesson.examples?.length
+    ? lesson.examples
+    : (lesson.example ? [lesson.example] : [])
 
   return (
     <article className="lesson-card">
@@ -81,16 +84,22 @@ export function LessonCard({
             </section>
           ))}
 
-          {lesson.example && (
-            <section className="worked-example">
-              <div className="section-label">Example</div>
-              <p className="example-prompt"><MathText text={lesson.example.prompt} /></p>
-              <ol>
-                {lesson.example.steps?.map((step, i) => <li key={i}><MathText text={step} /></li>)}
-              </ol>
-              <div className="example-answer"><CheckCircle2 size={15} /> <MathText text={lesson.example.answer} /></div>
+          {examples.map((example, idx) => (
+            <section key={idx} className="worked-example">
+              <div className="section-label">
+                {examples.length > 1 ? `Worked example ${idx + 1}` : 'Worked example'}
+              </div>
+              <p className="example-prompt"><MathText text={example.prompt} /></p>
+              {example.steps?.length > 0 && (
+                <ol>
+                  {example.steps.map((step, i) => <li key={i}><MathText text={step} /></li>)}
+                </ol>
+              )}
+              {example.answer && (
+                <div className="example-answer"><CheckCircle2 size={15} /> <MathText text={example.answer} /></div>
+              )}
             </section>
-          )}
+          ))}
 
           {lesson.takeaway && (
             <div className="takeaway-pill"><strong>Summary:</strong> <MathText text={lesson.takeaway} /></div>
@@ -107,7 +116,6 @@ export function LessonCard({
 
       <div className="lesson-source-row">
         <SourceButton citation={firstCite} onOpenSource={onOpenSource} />
-        <span className="muted small">Read the original after the lesson.</span>
       </div>
 
       {(onComplete || onSkip) && (

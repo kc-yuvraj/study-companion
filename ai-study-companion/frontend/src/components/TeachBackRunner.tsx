@@ -92,13 +92,30 @@ export function TeachBackRunner({
     let alive = true
     setLoadingLesson(true)
     setLessonError(null)
+    setLesson(null)
     api.getLesson(selectedId, studentId)
       .then((res) => { if (alive) { setLesson(res); setLoadingLesson(false) } })
       .catch((err) => { if (alive) { setLessonError(err instanceof Error ? err.message : 'Could not load concept.'); setLoadingLesson(false) } })
     return () => { alive = false }
   }, [selectedId, studentId])
 
+  // If the selected concept disappears (resource/subject deleted), move to a valid concept and reset stale attempt state.
+  useEffect(() => {
+    if (lockedConceptId || options.length === 0) return
+    if (selectedId && !options.some((o) => o.id === selectedId)) {
+      setSelectedId(options[0]?.id || null)
+      setResult(null)
+      setFollowUpResult(null)
+      setExplanation('')
+      setFollowUpAnswer('')
+      setError(null)
+      setShowExcerpt(false)
+    }
+  }, [options, selectedId, lockedConceptId])
+
   const selectedOption = useMemo(() => options.find((o) => o.id === selectedId), [options, selectedId])
+  const teachBackPrompt = lesson?.lesson.teach_back_prompt
+    || (selectedOption ? `Explain ${selectedOption.name}.` : 'Explain the main idea and why it works.')
 
   const resetForConcept = (id: string) => {
     if (lockedConceptId) return
@@ -198,7 +215,7 @@ export function TeachBackRunner({
             <>
               <div className="hint-strip">
                 <Lightbulb size={15} />
-                <span>{selectedOption ? `Explain ${selectedOption.name}.` : (lesson.lesson.teach_back_prompt || 'Explain the main idea and why it works.')} A rough answer is fine; you can use the microphone and edit before inserting.</span>
+                <span>{teachBackPrompt} A rough answer is fine; you can edit it before submitting.</span>
               </div>
               <label className="field-label" htmlFor="teachback-explanation">Your explanation</label>
               <textarea
@@ -207,11 +224,17 @@ export function TeachBackRunner({
                 rows={7}
                 value={explanation}
                 onChange={(e) => setExplanation(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                    e.preventDefault()
+                    if (!busy) void submitExplanation()
+                  }
+                }}
                 placeholder="Write the main idea, then explain why or how it works. Use an example if you can."
                 disabled={busy}
               />
               <div className="textarea-tools">
-                <span className="muted small">Type or speak. Review the transcript before inserting.</span>
+                <span className="muted small">Type or speak. Ctrl+Enter / Cmd+Enter submits.</span>
                 <MicButton
                   onTranscript={(t) => setExplanation((v) => `${v}${v ? ' ' : ''}${t}`)}
                   disabled={busy}
@@ -231,8 +254,10 @@ export function TeachBackRunner({
           {result && (
             <div className="teachback-result">
               <div className="result-toolbar">
-                <span className="muted small">Checking: {result.evaluation_mode === 'offline' ? 'offline rubric' : 'AI rubric'}</span>
-                <button className="btn btn-ghost btn-sm" onClick={resetAttempt}>
+                {result.evaluation_mode === 'offline' && (
+                  <span className="muted small">AI feedback unavailable — using keyword check.</span>
+                )}
+                <button className="btn btn-ghost btn-sm result-retry" onClick={resetAttempt}>
                   <RefreshCw size={14} /> Try again
                 </button>
               </div>
@@ -264,7 +289,13 @@ export function TeachBackRunner({
                       rows={3}
                       value={followUpAnswer}
                       onChange={(e) => setFollowUpAnswer(e.target.value)}
-                      placeholder="Answer in one or two sentences."
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                          e.preventDefault()
+                          if (!followUpBusy) void submitFollowUp()
+                        }
+                      }}
+                      placeholder="Answer in one or two sentences. Ctrl+Enter / Cmd+Enter submits."
                       disabled={followUpBusy}
                     />
                     <div className="form-actions">
@@ -296,11 +327,11 @@ export function TeachBackRunner({
 
               <div className="source-compare">
                 <button className="text-button" onClick={() => setShowExcerpt((v) => !v)}>
-                  <FileText size={14} /> {showExcerpt ? 'Hide original source' : 'Compare with original source'}
+                  <FileText size={14} /> {showExcerpt ? 'Hide excerpt' : 'Show excerpt'}
                 </button>
                 {result.citations[0] && (
                   <button className="btn btn-ghost btn-sm" onClick={() => onOpenSource(result.citations[0])}>
-                    View source
+                    Open full source
                   </button>
                 )}
                 {showExcerpt && (

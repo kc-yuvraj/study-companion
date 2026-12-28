@@ -43,7 +43,7 @@ class _GenQuestion(BaseModel):
     """Single question as returned by the LLM."""
     type: str
     question: str
-    options: list[_GenOption] = []
+    options: list[_GenOption] | None = None
     answer: str
     explanation: str
     solution_code: Optional[str] = None
@@ -128,40 +128,42 @@ def _build_prompt(
     )
 
 
-def _concept_has_formula(concept_id: str) -> bool:
-    """
-    Check if a concept has formulas by inspecting the index (concepts.json).
-    Returns False if index is unavailable.
-    """
+def _load_concept_records() -> list[dict]:
+    """Load concepts.json whether stored as a mapping id->data or a list."""
     try:
         import json as _json
         p = settings.CONCEPTS_PATH
         if not p.exists():
-            return False
+            return []
         data = _json.loads(p.read_text(encoding="utf-8"))
-        concepts = data if isinstance(data, list) else data.get("concepts", [])
-        for c in concepts:
-            if c.get("id") == concept_id:
-                return bool(c.get("has_formula", False))
+        if isinstance(data, list):
+            return [c for c in data if isinstance(c, dict)]
+        if isinstance(data, dict):
+            if isinstance(data.get("concepts"), list):
+                return [c for c in data["concepts"] if isinstance(c, dict)]
+            return [
+                {**cdata, "id": cid}
+                for cid, cdata in data.items()
+                if isinstance(cdata, dict)
+            ]
     except Exception as exc:
-        logger.debug("_concept_has_formula failed: %s", exc)
+        logger.debug("_load_concept_records failed: %s", exc)
+    return []
+
+
+def _concept_has_formula(concept_id: str) -> bool:
+    """Check if a concept has formulas by inspecting the index (concepts.json)."""
+    for c in _load_concept_records():
+        if c.get("id") == concept_id:
+            return bool(c.get("has_formula", False))
     return False
 
 
 def _concept_name(concept_id: str) -> str:
     """Return the human name of a concept from the index, or the id itself."""
-    try:
-        import json as _json
-        p = settings.CONCEPTS_PATH
-        if not p.exists():
-            return concept_id
-        data = _json.loads(p.read_text(encoding="utf-8"))
-        concepts = data if isinstance(data, list) else data.get("concepts", [])
-        for c in concepts:
-            if c.get("id") == concept_id:
-                return c.get("name", concept_id)
-    except Exception:
-        pass
+    for c in _load_concept_records():
+        if c.get("id") == concept_id:
+            return c.get("name", concept_id)
     return concept_id
 
 
@@ -194,9 +196,10 @@ def generate_questions(
     # ---------------------------------------------------------------- #
     chunks: list[Chunk] = []
     try:
-        from app.retrieval import retrieve  # type: ignore[import]
+        from app.retrieval.search import retrieve
         cname = _concept_name(concept_id)
-        chunks = retrieve(cname, concept_ids=[concept_id], top_n=4)
+        hits = retrieve(cname, concept_ids=[concept_id], top_n=4)
+        chunks = [hit.chunk for hit in hits]
         logger.info("generate_questions: retrieved %d chunks for %s", len(chunks), concept_id)
     except Exception as exc:
         logger.warning("generate_questions: retrieve failed (%s); using empty chunks", exc)

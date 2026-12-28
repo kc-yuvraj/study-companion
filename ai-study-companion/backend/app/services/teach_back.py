@@ -52,7 +52,7 @@ class _FollowLLM(BaseModel):
     gaps: list[str] = Field(default_factory=list)
 
 
-def _lesson_or_default(concept_id: str, concept_name: str) -> dict:
+def lesson_or_default(concept_id: str, concept_name: str) -> dict:
     lesson = get_lesson(concept_id)
     if lesson:
         return lesson
@@ -96,7 +96,7 @@ def evaluate_teach_back(req: TeachBackRequest) -> TeachBackOut:
         raise ValueError("Concept not found")
     concept_name = cdata["name"]
     subject_id = cdata.get("subject_id")
-    lesson = _lesson_or_default(req.concept_id, concept_name)
+    lesson = lesson_or_default(req.concept_id, concept_name)
     key_points = lesson.get("key_points") or []
     cites = citations_for_concept(index, req.concept_id, n_max=2)
     source_excerpt = ""
@@ -130,7 +130,11 @@ def evaluate_teach_back(req: TeachBackRequest) -> TeachBackOut:
             "and quote=\"\". Never paraphrase the student in quote. "
             "List specific strengths and gaps/misconceptions when present. "
             "Return one single follow-up question (not a list) that targets the most important gap, "
-            "or asks the student to apply the idea if the explanation is complete.\n"
+            "or asks the student to apply the idea if the explanation is complete. "
+            "Make it a conceptual question answerable in 1-2 sentences or by voice; do not ask "
+            "for a full symbolic derivation or a multi-step calculation. "
+            "Wrap every math expression in LaTeX delimiters with dollar signs, for example "
+            "$1/((A_0 - x)(B_0 - x))$ or $T_H$, never raw ASCII math.\n"
             'Return JSON: {"points":[{"present":0|1,"quote":"verbatim quote or empty"}, ...], '
             '"strengths": ["..."], "gaps": ["..."], "follow_up": "one question"}'
         )
@@ -211,7 +215,7 @@ def evaluate_followup(session_id: str, req: TeachBackFollowUpRequest) -> TeachBa
     index = get_index()
     cdata = index.concepts.get(concept_id, {})
     concept_name = cdata.get("name", concept_id)
-    lesson = _lesson_or_default(concept_id, concept_name)
+    lesson = lesson_or_default(concept_id, concept_name)
     answer = req.answer.strip()
     if _is_dont_know(answer) or _looks_like_gibberish(answer):
         raise TeachBackQualityError("Please write a clear answer in your own words.")
@@ -229,7 +233,8 @@ def evaluate_followup(session_id: str, req: TeachBackFollowUpRequest) -> TeachBa
             f"Follow-up question: {session.get('follow_up')}\n"
             f"Student answer: {answer}\n\n"
             "Decide whether the student's answer is correct and helpful. Give one short feedback sentence, "
-            "and up to 2 additional strengths/gaps only if new information is shown.\n"
+            "and up to 2 additional strengths/gaps only if new information is shown. "
+            "Wrap any math in LaTeX delimiters with dollar signs, for example $T_H$ or $k_B$.\n"
             'Return JSON: {"correct": bool, "feedback": "...", "strengths": [...], "gaps": [...]}'
         )
         try:

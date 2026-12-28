@@ -1,7 +1,7 @@
 import type {
-  BacklogItem, ChatResponse, DashboardData, Flashcard, GraphData, IngestJob, LessonPayload,
-  LibraryFile, QuestionPublic, ReportData, SourceData, StudyPlan, SubjectSummary, SubmitOut,
-  TeachBackFollowUpOut, TeachBackOut, TeachMePlan, VisionSteps,
+  BacklogItem, ChatResponse, DashboardData, Flashcard, GraphData, GraphRebuildResult, IngestJob,
+  LessonPayload, LibraryFile, QuestionPublic, ReportData, SourceData, StudyPlan, SubjectSummary,
+  SubmitOut, TeachBackFollowUpOut, TeachBackOut, TeachMePlan, VisionSteps,
 } from './types'
 
 export const DEMO_STUDENT_ID = 's_demo'
@@ -59,16 +59,29 @@ export const api = {
     request<BacklogItem>(`/backlog/${studentId}/${itemId}/resolve`, { method: 'POST' }),
   getStreak: (studentId = DEMO_STUDENT_ID) => request<DashboardData['streak']>(`/streak/${studentId}`),
 
+  updateStudent: (studentId: string, payload: { name?: string; daily_minutes?: number; exam_date?: string }) =>
+    request<{ student_id?: string; id?: string; name?: string; daily_minutes?: number }>(
+      `/students/${encodeURIComponent(studentId)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
+    ),
   addSubject: (payload: { subject_id?: string; name?: string; exam_date?: string; priority?: number; daily_minutes?: number }, studentId = DEMO_STUDENT_ID) =>
     request<SubjectSummary[]>(`/students/${studentId}/subjects`, { method: 'POST', body: JSON.stringify(payload) }),
   updateSubjectStatus: (subjectId: string, status: 'active' | 'completed', studentId = DEMO_STUDENT_ID) =>
     request<SubjectSummary[]>(`/students/${studentId}/subjects/${encodeURIComponent(subjectId)}`, { method: 'PATCH', body: JSON.stringify({ status }) }),
-  removeSubject: (subjectId: string, studentId = DEMO_STUDENT_ID) =>
-    request<SubjectSummary[]>(`/students/${studentId}/subjects/${encodeURIComponent(subjectId)}`, { method: 'DELETE' }),
-  getFlashcards: (subjectId?: string | null, n = 10, studentId = DEMO_STUDENT_ID) => {
+  renameSubject: (subjectId: string, name: string, studentId = DEMO_STUDENT_ID) =>
+    request<SubjectSummary[]>(`/students/${studentId}/subjects/${encodeURIComponent(subjectId)}`, { method: 'PATCH', body: JSON.stringify({ name }) }),
+  rebuildGraph: (subjectId: string) =>
+    request<GraphRebuildResult>(`/subjects/${encodeURIComponent(subjectId)}/rebuild-graph`, { method: 'POST' }),
+  removeSubject: (subjectId: string, studentId = DEMO_STUDENT_ID, deleteResources = false) =>
+    request<SubjectSummary[]>(
+      `/students/${studentId}/subjects/${encodeURIComponent(subjectId)}${deleteResources ? '?delete_resources=true' : ''}`,
+      { method: 'DELETE' },
+    ),
+  getFlashcards: (subjectId?: string | null, n = 10, studentId = DEMO_STUDENT_ID, refresh = false) => {
     const params = new URLSearchParams({ n: String(n) })
     if (subjectId) params.set('subject_id', subjectId)
-    return request<Flashcard[]>(`/learner/${studentId}/flashcards?${params.toString()}`)
+    if (refresh) params.set('refresh', 'true')
+    return request<Flashcard[]>(`/learner/${encodeURIComponent(studentId)}/flashcards?${params.toString()}`)
   },
   ingestResource: (file: File, subjectId?: string | null) => {
     const form = new FormData()
@@ -78,6 +91,11 @@ export const api = {
   },
   getIngestJob: (jobId: string) => request<IngestJob>(`/ingest/${encodeURIComponent(jobId)}`),
   getLibrary: () => request<LibraryFile[]>('/library'),
+  deleteResource: (subjectId: string, filename: string) =>
+    request<{ subject_id: string; filename: string; deleted_chunks: number; deleted_concepts: number }>(
+      `/library/${encodeURIComponent(subjectId)}/${encodeURIComponent(filename)}`,
+      { method: 'DELETE' },
+    ),
 
   chat: (payload: {
     student_id: string
@@ -86,14 +104,16 @@ export const api = {
     history?: { role: 'user' | 'assistant'; content: string }[]
   }) => request<ChatResponse>('/chat', { method: 'POST', body: JSON.stringify(payload) }),
 
-  getLesson: (conceptId: string, studentId = DEMO_STUDENT_ID) =>
-    request<LessonPayload>(`/lesson/${studentId}/${conceptId}`),
+  getLesson: (conceptId: string, studentId = DEMO_STUDENT_ID, detailed = false) =>
+    request<LessonPayload>(
+      `/lesson/${encodeURIComponent(studentId)}/${encodeURIComponent(conceptId)}${detailed ? '?detailed=true' : ''}`,
+    ),
   getGraph: (subjectId?: string | null, studentId = DEMO_STUDENT_ID) => {
     const params = new URLSearchParams({ student_id: studentId })
     if (subjectId) params.set('subject_id', subjectId)
     return request<GraphData>(`/graph?${params.toString()}`)
   },
-  getSource: (chunkId: string) => request<SourceData>(`/source/${chunkId}`),
+  getSource: (chunkId: string) => request<SourceData>(`/source/${encodeURIComponent(chunkId)}`),
 
   createTeachMePlan: (studentId: string, subjectIds: string[], conceptIds: string[] = [], includePrerequisites = true) =>
     request<TeachMePlan>('/teach-me/plan', {
@@ -104,11 +124,11 @@ export const api = {
       }),
     }),
   getTeachMePlan: (planId: string, studentId: string) =>
-    request<TeachMePlan>(`/teach-me/${planId}?student_id=${encodeURIComponent(studentId)}`),
+    request<TeachMePlan>(`/teach-me/${encodeURIComponent(planId)}?student_id=${encodeURIComponent(studentId)}`),
   completeTeachStep: (planId: string, stepId: number, studentId: string) =>
-    request<TeachMePlan>(`/teach-me/${planId}/step/${stepId}/complete?student_id=${encodeURIComponent(studentId)}`, { method: 'POST' }),
+    request<TeachMePlan>(`/teach-me/${encodeURIComponent(planId)}/step/${encodeURIComponent(String(stepId))}/complete?student_id=${encodeURIComponent(studentId)}`, { method: 'POST' }),
   skipTeachStep: (planId: string, stepId: number, studentId: string) =>
-    request<TeachMePlan>(`/teach-me/${planId}/step/${stepId}/skip?student_id=${encodeURIComponent(studentId)}`, { method: 'POST' }),
+    request<TeachMePlan>(`/teach-me/${encodeURIComponent(planId)}/step/${encodeURIComponent(String(stepId))}/skip?student_id=${encodeURIComponent(studentId)}`, { method: 'POST' }),
 
   evaluateTeachBack: (studentId: string, conceptId: string, explanation: string, inputMode = 'text') =>
     request<TeachBackOut>('/teach-back/evaluate', {
@@ -116,7 +136,7 @@ export const api = {
       body: JSON.stringify({ student_id: studentId, concept_id: conceptId, explanation, input_mode: inputMode }),
     }),
   submitTeachBackFollowUp: (sessionId: string, answer: string) =>
-    request<TeachBackFollowUpOut>(`/teach-back/${sessionId}/follow-up`, {
+    request<TeachBackFollowUpOut>(`/teach-back/${encodeURIComponent(sessionId)}/follow-up`, {
       method: 'POST', body: JSON.stringify({ answer }),
     }),
 
@@ -132,10 +152,10 @@ export const api = {
     method: 'POST', body: JSON.stringify(payload),
   }),
   submitQuiz: (quizId: string, answers: { question_id: string; answer: string; time_taken_s?: number }[]) =>
-    request<SubmitOut>(`/quiz/${quizId}/submit`, {
+    request<SubmitOut>(`/quiz/${encodeURIComponent(quizId)}/submit`, {
       method: 'POST', body: JSON.stringify({ answers }),
     }),
-  getReport: (quizId: string) => request<ReportData>(`/quiz/${quizId}/report`),
+  getReport: (quizId: string) => request<ReportData>(`/quiz/${encodeURIComponent(quizId)}/report`),
 
   visionChat: (file: File, studentId: string, question: string) => {
     const form = new FormData()
@@ -148,6 +168,6 @@ export const api = {
     const form = new FormData()
     form.append('file', file)
     form.append('student_id', studentId)
-    return request<VisionSteps>(`/quiz/${quizId}/questions/${questionId}/steps`, { method: 'POST', body: form })
+    return request<VisionSteps>(`/quiz/${encodeURIComponent(quizId)}/questions/${encodeURIComponent(questionId)}/steps`, { method: 'POST', body: form })
   },
 }

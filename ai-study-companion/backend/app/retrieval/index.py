@@ -8,6 +8,7 @@ import json
 import logging
 import pickle
 import re
+import shutil
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -259,6 +260,22 @@ def reset_index() -> None:
     """Drop the in-memory index singleton (used after rebuilding data or in tests)."""
     with _index_lock:
         _dispose_index_locked()
+
+
+def clear_index() -> None:
+    """Remove the persisted vector and BM25 indexes (e.g. when the last resource is deleted)."""
+    with _index_lock:
+        _dispose_index_locked()
+        try:
+            if settings.QDRANT_DIR.exists():
+                shutil.rmtree(settings.QDRANT_DIR, ignore_errors=True)
+            settings.QDRANT_DIR.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            logger.warning("Could not clear Qdrant storage", exc_info=True)
+        try:
+            settings.BM25_PATH.unlink(missing_ok=True)
+        except Exception:
+            logger.warning("Could not clear BM25 index", exc_info=True)
 
 
 def get_index() -> Index:

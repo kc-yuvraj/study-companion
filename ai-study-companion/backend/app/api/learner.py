@@ -76,13 +76,14 @@ async def get_schedule(student_id: str, subject_id: str | None = Query(default=N
 @router.get("/learner/{student_id}/flashcards", response_model=list[Flashcard])
 async def get_flashcards(
     student_id: str,
-    n: int = Query(default=10, ge=1, le=50),
+    n: int = Query(default=10, ge=1),
     subject_id: str | None = Query(default=None),
+    refresh: bool = Query(default=False),
 ) -> list[Flashcard]:
-    """Return flashcards for the student's weakest concepts."""
+    """Return flashcards for the student's weakest concepts (refresh deals a fresh set)."""
     if db.get_student(student_id) is None:
         raise HTTPException(status_code=404, detail=f"Student {student_id} not found.")
-    return make_flashcards(student_id, n=n, subject_id=subject_id)
+    return make_flashcards(student_id, n=n, subject_id=subject_id, refresh=refresh)
 
 
 @router.get("/graph", response_model=GraphOut)

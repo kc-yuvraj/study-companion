@@ -85,11 +85,12 @@ export function NumericFields({
 }
 
 export function ShortAnswerField({
-  value, onChange, onTranscript, disabled = false, placeholder = 'Write your answer in your own words…',
+  value, onChange, onTranscript, onSubmit, disabled = false, placeholder = 'Write your answer in your own words…',
 }: {
   value: string
   onChange: (v: string) => void
   onTranscript: (t: string) => void
+  onSubmit?: () => void
   disabled?: boolean
   placeholder?: string
 }) {
@@ -100,12 +101,20 @@ export function ShortAnswerField({
         className="answer-textarea"
         value={value}
         onChange={(e) => onChange(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+            e.preventDefault()
+            if (!disabled) onSubmit?.()
+          }
+        }}
         placeholder={placeholder}
         rows={5}
         disabled={disabled}
       />
       <div className="textarea-tools">
-        <span className="muted small">Type, or use the microphone and review the transcript before inserting.</span>
+        <span className="muted small">
+          Type, or use the microphone and review the transcript before inserting.{onSubmit ? ' Ctrl+Enter / Cmd+Enter submits.' : ''}
+        </span>
         <MicButton
           disabled={disabled}
           label="Dictate your answer"

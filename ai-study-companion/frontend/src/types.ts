@@ -62,6 +62,7 @@ export interface WeakPrereq {
   concept_id: string
   name: string
   mastery: number
+  n_attempts?: number
 }
 
 export interface WeakConcept {
@@ -71,6 +72,7 @@ export interface WeakConcept {
   subject_name: string
   color: string
   mastery: number
+  n_attempts: number
   weak_prerequisites: WeakPrereq[]
 }
 
@@ -100,6 +102,9 @@ export interface SubjectSummary {
   n_concepts: number
   n_chunks: number
   n_mastered: number
+  n_attempts?: number
+  studied_count?: number
+  started?: boolean
 }
 
 export interface Flashcard {
@@ -135,7 +140,7 @@ export interface StreakData {
 }
 
 export interface DashboardData {
-  student: { student_id: string; name: string }
+  student: { student_id: string; name: string; daily_minutes?: number }
   overall_mastery: number
   streak: StreakData
   backlog_count: number
@@ -168,6 +173,12 @@ export interface LessonKeyPoint {
   keywords: string[]
 }
 
+export interface LessonExample {
+  prompt: string
+  steps: string[]
+  answer: string
+}
+
 export interface LessonPayload {
   concept_id: string
   name: string
@@ -179,12 +190,14 @@ export interface LessonPayload {
     title: string
     summary: string
     sections: { heading: string; body: string }[]
-    example?: { prompt: string; steps: string[]; answer: string }
+    example?: LessonExample
+    examples?: LessonExample[]
     takeaway: string
     common_mistake?: string
     teach_back_prompt?: string
     follow_up?: string
     key_points?: LessonKeyPoint[]
+    detailed?: boolean
   }
   citations: Citation[]
   source_excerpt: string
@@ -334,6 +347,14 @@ export interface GraphData {
   nodes: { id: string; name: string; topic: string; mastery?: number | null }[]
   edges: [string, string][]
   topics: { id: string; name: string }[]
+}
+
+export interface GraphRebuildResult {
+  subject_id: string
+  n_chunks: number
+  n_concepts: number
+  topics: number
+  edges: number
 }
 
 export interface SourceData {

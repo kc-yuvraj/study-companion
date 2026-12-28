@@ -9,7 +9,7 @@ import networkx as nx
 
 from app import db
 from app.retrieval.index import get_index
-from app.services.catalog import catalog_map, days_to_exam, subject_display
+from app.services.catalog import catalog_map, days_to_exam, student_subject_names, subject_display
 from app.services.lessons import citations_for_concept
 from app.study_schemas import PlanDay, PlanItem, PlanSubjectSummary, StudyPlanOut
 
@@ -64,6 +64,7 @@ def build_study_plan(student_id: str, start: date | None = None) -> StudyPlanOut
     today = start or date.today()
     index = get_index()
     cat = catalog_map()
+    display_names = student_subject_names(student_id)
     settings = [
         s for s in db.get_student_subjects(student_id)
         if (s.get("status") or "active") == "active"
@@ -85,6 +86,10 @@ def build_study_plan(student_id: str, start: date | None = None) -> StudyPlanOut
         if dte is not None and dte >= 0:
             max_dte = max(max_dte, dte)
         avg = round(sum(masteries.values()) / len(masteries), 3) if masteries else 0.0
+        base_meta = dict(cat.get(sid, subject_display(sid)))
+        if display_names.get(sid):
+            base_meta["name"] = display_names[sid]
+            base_meta["short_name"] = display_names[sid]
         states[sid] = {
             "setting": setting,
             "concepts": concepts,
@@ -96,7 +101,7 @@ def build_study_plan(student_id: str, start: date | None = None) -> StudyPlanOut
             "daily_minutes": max(15, int(setting.get("daily_minutes", 45))),
             "avg": avg,
             "n_mastered": sum(1 for m in masteries.values() if m >= 0.7),
-            "meta": cat.get(sid, subject_display(sid)),
+            "meta": base_meta,
         }
 
     if not states:

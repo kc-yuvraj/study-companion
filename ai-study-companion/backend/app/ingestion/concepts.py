@@ -64,14 +64,94 @@ def slug(name: str) -> str:
     return s.strip("_") or "concept"
 
 
+# Overly generic single-word labels that add noise instead of a real concept.
+NOISE_CONCEPTS = {
+    "example", "examples", "reaction", "reactions", "base", "bases",
+    "mechanism", "mechanisms", "substitution", "substitutions",
+    "oxygen", "carbon", "stability",
+}
+
+_MATH_SUBJECT_IDS = {
+    "calculus", "math", "mathematics", "algebra", "pre_calculus",
+    "precalculus", "linear_algebra", "statistics", "probability",
+}
+_MATH_UTILITY_SLUGS = {
+    "partial_fractions", "partial_fraction", "partial_fraction_decomposition",
+    "polynomial_division", "integration_by_parts", "trigonometric_substitution",
+    "common_denominator", "long_division", "correlation_coefficient",
+    "least_squares_fit", "least_squares", "linear_regression", "standard_deviation",
+}
+_SMALL_WORDS = {
+    "a", "an", "and", "as", "at", "but", "by", "for", "from", "in",
+    "into", "of", "on", "or", "the", "to", "via", "vs", "with",
+}
+_ACRONYM_CASE = {
+    "sn1": "SN1", "sn2": "SN2", "e1": "E1", "e2": "E2",
+    "ph": "pH", "pka": "pKa", "nmr": "NMR", "ir": "IR", "uv": "UV",
+    "dna": "DNA", "rna": "RNA", "atp": "ATP",
+}
+
+
+def _cap_part(part: str) -> str:
+    low = part.lower()
+    if low in _ACRONYM_CASE:
+        return _ACRONYM_CASE[low]
+    if low == "β":
+        return "β"
+    m = re.match(r"^(.+)'s$", low)
+    if m:
+        return _cap_part(m.group(1)) + "'s"
+    return low[:1].upper() + low[1:]
+
+
+def normalize_concept_name(raw: str) -> str:
+    """Normalize extracted concept labels for display and stable slugs."""
+    s = re.sub(r"\s+", " ", (raw or "").replace("_", " ")).strip()
+    if not s:
+        return ""
+    # Possessive casing produced by naive .title() (Zaitsev'S -> Zaitsev's).
+    s = re.sub(r"(?i)([A-Za-z])['’]s\b", r"\1's", s)
+    # ASCII Greek labels from extraction/OCR: B-elimination -> β-elimination, etc.
+    s = re.sub(r"(?i)\bbeta\s*-\s*elimination\b", "β-elimination", s)
+    s = re.sub(r"(?i)\bbeta\s+hydrogen\b", "β-hydrogen", s)
+    s = re.sub(r"(?i)\bb\s*-\s*elimination\b", "β-elimination", s)
+    s = re.sub(r"(?i)\bb\s+hydrogen\b", "β-hydrogen", s)
+    words = s.split(" ")
+    out: list[str] = []
+    for i, word in enumerate(words):
+        low = word.lower()
+        if 0 < i < len(words) - 1 and low in _SMALL_WORDS:
+            out.append(low)
+        else:
+            out.append("-".join(_cap_part(part) for part in word.split("-")))
+    return " ".join(out)
+
+
+def is_noise_concept(name: str) -> bool:
+    low = (name or "").strip().lower()
+    return low in NOISE_CONCEPTS
+
+
+def is_incidental_math(name: str, subject_id: str = "") -> bool:
+    """Filter generic math tools from non-math subjects (e.g. Partial Fractions in Photochem)."""
+    if not subject_id:
+        return False
+    if normalize_subject_id(subject_id) in _MATH_SUBJECT_IDS:
+        return False
+    return slug(name) in _MATH_UTILITY_SLUGS
+
+
 # ------------------------------------------------------------------ #
 # Pass 1: Extract concepts
 # ------------------------------------------------------------------ #
 
-def _pass1_extract(chunks: list[Chunk]) -> tuple[dict[int, list[ConceptItem]], list[tuple[str, str]]]:
+def _pass1_extract(
+    chunks: list[Chunk], subject_id: str = "",
+) -> tuple[dict[int, list[ConceptItem]], list[tuple[str, str]]]:
     """Batched extraction of 5 chunks per LLM call."""
     chunk_concepts: dict[int, list[ConceptItem]] = defaultdict(list)
     raw_edges: list[tuple[str, str]] = []
+    subject_label = subject_id.replace("_", " ") if subject_id else "the subject"
 
     batch_size = 5
     for start_idx in range(0, len(chunks), batch_size):
@@ -81,11 +161,17 @@ def _pass1_extract(chunks: list[Chunk]) -> tuple[dict[int, list[ConceptItem]], l
             excerpts_text += f"\n--- Excerpt {i} ({c.type}, {c.source_title}) ---\n{c.text[:800]}\n"
 
         prompt = (
+            f"Subject: {subject_label}\n"
             "For each numbered course excerpt, return JSON:\n"
             '{"items":[{"i":1,"concepts":[{"name":"...","has_formula":true|false}],'
-            '"prerequisites":[["concept","needs_concept"],...]}]}\n'
+            '"prerequisites":[["prerequisite","dependent"],...]}]}\n'
             'Rules: use short standard textbook names (e.g. "entropy", not "the entropy of the system").\n'
-            "2-4 concepts per excerpt. Only list prerequisites that are clearly required to understand the concept.\n"
+            "2-4 concepts per excerpt. Only list prerequisites that are clearly required to understand the concept. "
+            'Edge direction is strict: ["prerequisite","dependent"] means the prerequisite MUST be understood BEFORE the dependent concept.\n'
+            "Extract only core concepts taught in this subject. Ignore generic headings/words "
+            "(examples, reaction, base, mechanism, substitution, oxygen, carbon, stability) and "
+            "incidental math utilities used only as calculation tools (for example partial fractions "
+            "inside a chemistry or photochemistry subject).\n"
             f"EXCERPTS:\n{excerpts_text}"
         )
 
@@ -110,20 +196,28 @@ def _pass1_extract(chunks: list[Chunk]) -> tuple[dict[int, list[ConceptItem]], l
 
 def _pass2_canonicalize(
     all_raw_concepts: list[ConceptItem],
+    subject_id: str = "",
 ) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
-    """Embed all concept names, cluster similar ones, choose canonical forms."""
+    """Normalize, filter, embed, and cluster concept names into canonical forms."""
     if not all_raw_concepts:
         # Fallback if no concepts extracted
         return {}, {}
 
     surface_counts: Counter[str] = Counter()
     formula_map: dict[str, bool] = defaultdict(bool)
+    raw_to_clean: dict[str, str] = {}
     for c in all_raw_concepts:
-        name_clean = c.name.strip().title()
-        if name_clean:
-            surface_counts[name_clean] += 1
-            if c.has_formula:
-                formula_map[name_clean] = True
+        raw = (c.name or "").strip()
+        if not raw:
+            continue
+        name_clean = normalize_concept_name(raw)
+        if not name_clean or is_noise_concept(name_clean) or is_incidental_math(name_clean, subject_id):
+            continue
+        raw_to_clean[raw] = name_clean
+        raw_to_clean[raw.lower()] = name_clean
+        surface_counts[name_clean] += 1
+        if c.has_formula:
+            formula_map[name_clean] = True
 
     unique_names = list(surface_counts.keys())
     if not unique_names:
@@ -171,6 +265,10 @@ def _pass2_canonicalize(
         for m in members:
             name_to_canonical_id[m.lower()] = c_id
             name_to_canonical_id[m] = c_id
+        for raw, clean in raw_to_clean.items():
+            if clean in members:
+                name_to_canonical_id[raw] = c_id
+                name_to_canonical_id[raw.lower()] = c_id
 
         canonical_concepts[c_id] = {
             "name": canonical_name,
@@ -183,55 +281,338 @@ def _pass2_canonicalize(
 
 
 # ------------------------------------------------------------------ #
-# Pass 3: Topics grouping
+# Pass 3: Topics grouping (batched, scales to any number of concepts)
 # ------------------------------------------------------------------ #
 
+TOPIC_BATCH_SIZE = 28
+MAX_TOPIC_RETRY_DEPTH = 2
+MAX_TOPICS = 10
+FALLBACK_TOPIC_GROUP_SIZE = 5
+
+PREREQ_BATCH_SIZE = 20
+CROSS_TOPIC_BATCH_SIZE = 16
+MAX_PREREQ_RETRY_DEPTH = 2
+MAX_RAW_HUB_FANOUT = 4
+MAX_HUB_FANOUT = 6
+LLM_EDGE_WEIGHT = 3
+
+
+def _concept_lookup(canonical_concepts: dict[str, dict[str, Any]]) -> dict[str, str]:
+    """Map ids, names, normalized names and slugs to canonical concept ids."""
+    lookup: dict[str, str] = {}
+    for cid, data in canonical_concepts.items():
+        name = str(data.get("name") or "").strip()
+        lookup[cid] = cid
+        lookup[cid.lower()] = cid
+        if name:
+            lookup[name] = cid
+            lookup[name.lower()] = cid
+            norm = normalize_concept_name(name)
+            lookup[norm] = cid
+            lookup[norm.lower()] = cid
+            lookup[slug(norm)] = cid
+    return lookup
+
+
+def _resolve_concept_id(
+    raw: str,
+    canonical_concepts: dict[str, dict[str, Any]],
+    lookup: dict[str, str] | None = None,
+) -> str | None:
+    if not raw:
+        return None
+    lookup = lookup or _concept_lookup(canonical_concepts)
+    text = str(raw).strip()
+    if not text:
+        return None
+    norm = normalize_concept_name(text)
+    for key in (text, text.lower(), norm, norm.lower(), slug(norm)):
+        if key in lookup:
+            return lookup[key]
+    return None
+
+
+def _fallback_topic_groups(
+    names: list[str], lookup: dict[str, str]
+) -> list[dict[str, Any]]:
+    """Deterministic local grouping used only if the LLM fails after a smaller-batch retry."""
+    topics: list[dict[str, Any]] = []
+    for start in range(0, len(names), FALLBACK_TOPIC_GROUP_SIZE):
+        group_names = names[start : start + FALLBACK_TOPIC_GROUP_SIZE]
+        ids = []
+        for name in group_names:
+            cid = _resolve_concept_id(name, {}, lookup)
+            if cid and cid not in ids:
+                ids.append(cid)
+        if not ids:
+            continue
+        title = f"{group_names[0]} and related ideas"
+        topics.append({
+            "id": slug(title),
+            "name": title,
+            "concepts": ids,
+        })
+    return topics
+
+
+def _group_topic_batch(
+    names: list[str],
+    lookup: dict[str, str],
+    depth: int = 0,
+) -> list[dict[str, Any]]:
+    """Ask the LLM to group one batch of concept names into coherent topics."""
+    if not names:
+        return []
+    if len(names) == 1:
+        cid = _resolve_concept_id(names[0], {}, lookup)
+        if not cid:
+            return []
+        title = names[0]
+        return [{"id": slug(title), "name": title, "concepts": [cid]}]
+
+    prompt = (
+        "Group these course concepts into coherent topics in pedagogical order.\n"
+        'Return JSON: {"topics":[{"id":"slug","name":"Title","concepts":["concept name",...]}]}\n'
+        "Use concise, reusable topic names that could apply to multiple batches of the same subject. "
+        "Return between 2 and 5 topics for this batch. Every listed concept must appear in exactly one topic. "
+        "Order topics in teaching order.\n"
+        f"CONCEPTS:\n{json.dumps(names)}"
+    )
+    try:
+        res: TopicsOut = chat_json(prompt, TopicsOut, role="gen", temperature=0.2)
+        assigned: set[str] = set()
+        topics: list[dict[str, Any]] = []
+        by_id: dict[str, dict[str, Any]] = {}
+        for indexed, topic in enumerate(res.topics, start=1):
+            tid = slug(topic.id or topic.name or f"topic_{indexed}")
+            title = (topic.name or tid).strip() or tid
+            ids: list[str] = []
+            for raw_name in topic.concepts:
+                cid = _resolve_concept_id(raw_name, {}, lookup)
+                if cid and cid not in assigned and cid not in ids:
+                    ids.append(cid)
+            if not ids:
+                continue
+            if tid in by_id:
+                for cid in ids:
+                    if cid not in by_id[tid]["concepts"]:
+                        by_id[tid]["concepts"].append(cid)
+                    assigned.add(cid)
+            else:
+                item = {"id": tid, "name": title, "concepts": ids}
+                by_id[tid] = item
+                topics.append(item)
+                assigned.update(ids)
+        if not topics:
+            raise ValueError("LLM returned no assignable topics")
+        missing = []
+        for name in names:
+            cid = _resolve_concept_id(name, {}, lookup)
+            if cid and cid not in assigned:
+                missing.append(name)
+        if missing:
+            if len(missing) < len(names):
+                topics.extend(_group_topic_batch(missing, lookup, depth=depth))
+            elif len(names) > 3 and depth < MAX_TOPIC_RETRY_DEPTH:
+                mid = len(names) // 2
+                topics = (
+                    _group_topic_batch(names[:mid], lookup, depth=depth + 1)
+                    + _group_topic_batch(names[mid:], lookup, depth=depth + 1)
+                )
+            else:
+                topics.extend(_fallback_topic_groups(missing, lookup))
+        return topics
+    except Exception as exc:
+        logger.warning(
+            "Topic grouping LLM call failed for batch of %d concepts (depth %d): %s",
+            len(names), depth, exc,
+        )
+        if len(names) > 3 and depth < MAX_TOPIC_RETRY_DEPTH:
+            # Retry once/smaller: split the failed batch and try each half.
+            mid = len(names) // 2
+            return (
+                _group_topic_batch(names[:mid], lookup, depth=depth + 1)
+                + _group_topic_batch(names[mid:], lookup, depth=depth + 1)
+            )
+        return _fallback_topic_groups(names, lookup)
+
+
+def _consolidate_topics(
+    topics: list[dict[str, Any]], canonical_concepts: dict[str, dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Keep at most MAX_TOPICS coherent topics by merging overflow into the nearest kept topic."""
+    if len(topics) <= MAX_TOPICS:
+        return topics
+    ranked = sorted(
+        enumerate(topics),
+        key=lambda item: (-len(item[1]["concepts"]), item[0]),
+    )
+    keep_pairs = sorted(ranked[:MAX_TOPICS], key=lambda item: item[0])
+    drop_pairs = ranked[MAX_TOPICS:]
+    kept = [item[1] for item in keep_pairs]
+    try:
+        dropped = [pair[1] for pair in drop_pairs]
+        names = [t["name"] for t in kept] + [t["name"] for t in dropped]
+        vectors = embed_texts(names)
+        kept_vecs = vectors[: len(kept)]
+        drop_vecs = vectors[len(kept):]
+        for offset, (_, topic) in enumerate(drop_pairs):
+            sims = np.dot(kept_vecs, drop_vecs[offset])
+            best_idx = int(np.argmax(sims))
+            target = kept[best_idx]
+            for cid in topic["concepts"]:
+                if cid not in target["concepts"]:
+                    target["concepts"].append(cid)
+    except Exception:
+        logger.warning("Topic consolidation similarity failed; merging overflow sequentially", exc_info=True)
+        for _, topic in drop_pairs:
+            target = kept[0]
+            for cid in topic["concepts"]:
+                if cid not in target["concepts"]:
+                    target["concepts"].append(cid)
+    return kept
+
+
 def _pass3_topics(canonical_concepts: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
-    """Group canonical concepts into 6-10 topics via LLM."""
+    """Group canonical concepts into coherent topics via batched LLM calls."""
     if not canonical_concepts:
         return []
 
-    c_names = [data["name"] for data in canonical_concepts.values()]
-    prompt = (
-        "Group these course concepts into 6-10 topics in pedagogical order.\n"
-        'Return JSON: {"topics":[{"id":"slug","name":"Title","concepts":["concept name",...]}]}\n'
-        "Every concept must appear in exactly one topic. Order topics in teaching order.\n"
-        f"CONCEPTS:\n{json.dumps(c_names)}"
-    )
+    lookup = _concept_lookup(canonical_concepts)
+    names = [str(data.get("name") or cid) for cid, data in canonical_concepts.items()]
 
-    try:
-        res: TopicsOut = chat_json(prompt, TopicsOut, role="gen", temperature=0.2)
-        assigned_names = set()
-        topics_list = []
+    merged: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
 
-        for idx, t in enumerate(res.topics, start=1):
-            tid = slug(t.id or t.name)
-            topics_list.append({"id": tid, "name": t.name, "order": idx})
-            for c_name in t.concepts:
-                c_id = slug(c_name)
-                if c_id in canonical_concepts:
-                    canonical_concepts[c_id]["topic"] = tid
-                    assigned_names.add(c_id)
+    def merge_topics(batch_topics: list[dict[str, Any]]) -> None:
+        for topic in batch_topics:
+            tid = slug(topic.get("id") or topic.get("name") or "topic") or "topic"
+            title = (topic.get("name") or tid).strip() or tid
+            ids = []
+            for raw_name in topic.get("concepts", []):
+                cid = _resolve_concept_id(raw_name, canonical_concepts, lookup)
+                if cid and cid not in ids:
+                    ids.append(cid)
+            if not ids:
+                continue
+            if tid in merged:
+                target = merged[tid]
+                for cid in ids:
+                    if cid not in target["concepts"]:
+                        target["concepts"].append(cid)
+            else:
+                merged[tid] = {"id": tid, "name": title, "order": len(order), "concepts": ids}
+                order.append(tid)
 
-        # Fallback for unassigned concepts: assign to first topic
-        if topics_list:
-            first_tid = topics_list[0]["id"]
-            for cid, data in canonical_concepts.items():
-                if data["topic"] is None:
-                    data["topic"] = first_tid
+    for start in range(0, len(names), TOPIC_BATCH_SIZE):
+        batch = names[start : start + TOPIC_BATCH_SIZE]
+        merge_topics(_group_topic_batch(batch, lookup))
 
-        return topics_list
-    except Exception as exc:
-        logger.warning("Topic grouping LLM call failed: %s. Using default topic.", exc)
-        default_tid = "general"
+    # Catch any concepts the model omitted, using a smaller follow-up batch.
+    assigned = {cid for topic in merged.values() for cid in topic["concepts"]}
+    missing = [
+        name for cid, name in zip(canonical_concepts.keys(), names)
+        if cid not in assigned
+    ]
+    if missing:
+        merge_topics(_group_topic_batch(missing, lookup))
+
+    topics_list = [merged[tid] for tid in order]
+    topics_list = _consolidate_topics(topics_list, canonical_concepts)
+    topics_list.sort(key=lambda t: t["order"])
+    if not topics_list:
+        # Last-resort deterministic grouping; never collapse a large subject to one bucket unless it is tiny.
+        topics_list = _fallback_topic_groups(names, lookup)
+
+    assigned = set()
+    cleaned: list[dict[str, Any]] = []
+    for idx, topic in enumerate(topics_list, start=1):
+        ids = []
+        for cid in topic["concepts"]:
+            if cid in canonical_concepts and cid not in assigned:
+                ids.append(cid)
+                assigned.add(cid)
+        if not ids:
+            continue
+        tid = topic["id"]
+        cleaned.append({"id": tid, "name": topic["name"], "order": idx})
+        for cid in ids:
+            canonical_concepts[cid]["topic"] = tid
+
+    if not cleaned and canonical_concepts:
+        # Safety net: if every topic was empty after filtering, keep concepts grouped, not dropped.
+        fallback = _fallback_topic_groups(names, lookup)
+        for idx, topic in enumerate(fallback, start=1):
+            tid = topic["id"]
+            cleaned.append({"id": tid, "name": topic["name"], "order": idx})
+            for cid in topic["concepts"]:
+                if cid in canonical_concepts:
+                    canonical_concepts[cid]["topic"] = tid
+
+    # Assign any concept still without a topic to the first topic.
+    if cleaned:
+        first_tid = cleaned[0]["id"]
         for data in canonical_concepts.values():
-            data["topic"] = default_tid
-        return [{"id": default_tid, "name": "General Topics", "order": 1}]
+            if data.get("topic") is None:
+                data["topic"] = first_tid
+    return cleaned
 
 
 # ------------------------------------------------------------------ #
 # Pass 4: Prerequisites DAG
 # ------------------------------------------------------------------ #
+
+def _ask_prereq_edges(
+    concept_ids: list[str],
+    context_label: str,
+    canonical_concepts: dict[str, dict[str, Any]],
+    lookup: dict[str, str],
+    depth: int = 0,
+) -> list[tuple[str, str]]:
+    """Ask the LLM for directed prerequisite edges among a bounded concept batch."""
+    if len(concept_ids) < 2:
+        return []
+    allowed = set(concept_ids)
+    names = [canonical_concepts[cid]["name"] for cid in concept_ids]
+    prompt = (
+        f"Context: {context_label}\n"
+        f"Concepts:\n{json.dumps(names)}\n"
+        "List essential prerequisite relationships among these concepts. "
+        "Edge direction is strict: [\"prerequisite\", \"dependent\"] means the prerequisite MUST be "
+        "understood BEFORE the dependent concept. Never reverse the arrow order. "
+        "Only include relationships genuinely required to understand the dependent concept; "
+        "usually 0-2 prerequisites per concept. Avoid weak associations and do not make one concept "
+        "a prerequisite for everything.\n"
+        'Return JSON: {"edges":[["prerequisite","dependent"],...]}'
+    )
+    try:
+        res: PrereqEdgesOut = chat_json(prompt, PrereqEdgesOut, role="gen", temperature=0.15)
+        out: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for edge in res.edges:
+            if not isinstance(edge, (list, tuple)) or len(edge) != 2:
+                continue
+            p_id = _resolve_concept_id(str(edge[0]), canonical_concepts, lookup)
+            c_id = _resolve_concept_id(str(edge[1]), canonical_concepts, lookup)
+            if p_id and c_id and p_id != c_id and p_id in allowed and c_id in allowed:
+                pair = (p_id, c_id)
+                if pair not in seen:
+                    seen.add(pair)
+                    out.append(pair)
+        return out
+    except Exception as exc:
+        logger.warning(
+            "Prerequisite extraction failed for %s (%d concepts, depth %d): %s",
+            context_label, len(concept_ids), depth, exc,
+        )
+        if len(concept_ids) > 4 and depth < MAX_PREREQ_RETRY_DEPTH:
+            mid = len(concept_ids) // 2
+            return (
+                _ask_prereq_edges(concept_ids[:mid], context_label, canonical_concepts, lookup, depth + 1)
+                + _ask_prereq_edges(concept_ids[mid:], context_label, canonical_concepts, lookup, depth + 1)
+            )
+        return []
+
 
 def _pass4_prerequisites(
     raw_edges: list[tuple[str, str]],
@@ -239,54 +620,110 @@ def _pass4_prerequisites(
     canonical_concepts: dict[str, dict[str, Any]],
     topics_list: list[dict[str, Any]],
 ) -> list[tuple[str, str]]:
-    """Build directed acyclic graph (DAG) of prerequisites."""
-    edge_counts: Counter[tuple[str, str]] = Counter()
+    """Build a bounded, directed acyclic prerequisite graph."""
+    lookup = _concept_lookup(canonical_concepts)
+    if name_to_cid:
+        for raw_name, cid in name_to_cid.items():
+            if cid in canonical_concepts and raw_name:
+                lookup.setdefault(str(raw_name), cid)
+                lookup.setdefault(str(raw_name).lower(), cid)
 
+    raw_counts: Counter[tuple[str, str]] = Counter()
     for prereq_name, concept_name in raw_edges:
-        p_id = name_to_cid.get(prereq_name.lower()) or name_to_cid.get(prereq_name)
-        c_id = name_to_cid.get(concept_name.lower()) or name_to_cid.get(concept_name)
-        if p_id and c_id and p_id != c_id and p_id in canonical_concepts and c_id in canonical_concepts:
-            edge_counts[(p_id, c_id)] += 1
+        p_id = _resolve_concept_id(prereq_name, canonical_concepts, lookup)
+        c_id = _resolve_concept_id(concept_name, canonical_concepts, lookup)
+        if p_id and c_id and p_id != c_id:
+            raw_counts[(p_id, c_id)] += 1
 
-    # Ask LLM for missing edges per topic
+    # Cap raw co-occurrence fan-out per prerequisite so one hub never becomes a flat star.
+    edge_counts: Counter[tuple[str, str]] = Counter()
+    raw_by_source: dict[str, list[tuple[int, str]]] = defaultdict(list)
+    for (u, v), count in raw_counts.items():
+        raw_by_source[u].append((count, v))
+    for u, targets in raw_by_source.items():
+        targets.sort(key=lambda item: (-item[0], item[1]))
+        for count, v in targets[:MAX_RAW_HUB_FANOUT]:
+            edge_counts[(u, v)] += count
+
+    # Batched per-topic prerequisite extraction.
     for topic in topics_list:
         tid = topic["id"]
-        topic_concepts = [c["name"] for c in canonical_concepts.values() if c["topic"] == tid]
-        if len(topic_concepts) >= 2:
-            prompt = (
-                f"Given these concepts in topic '{topic['name']}':\n{json.dumps(topic_concepts)}\n"
-                'List essential prerequisite relationships. Return JSON: {"edges":[["prerequisite","dependent"],...]}'
-            )
-            try:
-                res: PrereqEdgesOut = chat_json(prompt, PrereqEdgesOut, role="gen", temperature=0.2)
-                for edge in res.edges:
-                    if len(edge) == 2:
-                        p_id = slug(edge[0])
-                        c_id = slug(edge[1])
-                        if p_id in canonical_concepts and c_id in canonical_concepts and p_id != c_id:
-                            edge_counts[(p_id, c_id)] += 1
-            except Exception:
-                pass
+        member_ids = [
+            cid for cid, cdata in canonical_concepts.items()
+            if cdata.get("topic") == tid
+        ]
+        for start in range(0, len(member_ids), PREREQ_BATCH_SIZE):
+            batch = member_ids[start : start + PREREQ_BATCH_SIZE]
+            for pair in _ask_prereq_edges(
+                batch, f"Topic '{topic.get('name', tid)}'", canonical_concepts, lookup,
+            ):
+                edge_counts[pair] += LLM_EDGE_WEIGHT
 
-    # Build networkx DiGraph and ensure DAG (break cycles)
+    # Lightweight cross-topic pass over top-level concepts (those with no intra-topic prerequisite).
+    if len(topics_list) > 1:
+        top_ids: list[str] = []
+        seen_top: set[str] = set()
+        for topic in topics_list:
+            tid = topic["id"]
+            members = [
+                cid for cid, cdata in canonical_concepts.items()
+                if cdata.get("topic") == tid
+            ]
+            if not members:
+                continue
+            top = [
+                cid for cid in members
+                if not any(
+                    (other, cid) in edge_counts
+                    for other in members if other != cid
+                )
+            ]
+            if not top:
+                top = members[:2]
+            for cid in top[:3]:
+                if cid not in seen_top:
+                    seen_top.add(cid)
+                    top_ids.append(cid)
+        for start in range(0, len(top_ids), CROSS_TOPIC_BATCH_SIZE):
+            batch = top_ids[start : start + CROSS_TOPIC_BATCH_SIZE]
+            for pair in _ask_prereq_edges(
+                batch, "Cross-topic links among top-level concepts", canonical_concepts, lookup,
+            ):
+                if canonical_concepts[pair[0]].get("topic") != canonical_concepts[pair[1]].get("topic"):
+                    edge_counts[pair] += LLM_EDGE_WEIGHT
+
+    # Cap final single-node hub fan-out (keeping strongest / LLM-confirmed relationships).
+    final_counts: Counter[tuple[str, str]] = Counter()
+    by_source: dict[str, list[tuple[int, str]]] = defaultdict(list)
+    for (u, v), weight in edge_counts.items():
+        if u in canonical_concepts and v in canonical_concepts and u != v:
+            by_source[u].append((weight, v))
+    for u, targets in by_source.items():
+        targets.sort(key=lambda item: (-item[0], item[1]))
+        for weight, v in targets[:MAX_HUB_FANOUT]:
+            final_counts[(u, v)] = weight
+
+    # Build networkx DiGraph and ensure DAG (break cycles by weakest edge).
     G = nx.DiGraph()
     for cid in canonical_concepts:
         G.add_node(cid)
 
-    for (u, v), count in edge_counts.items():
+    for (u, v), count in sorted(final_counts.items()):
         G.add_edge(u, v, weight=count)
 
     while not nx.is_directed_acyclic_graph(G):
         try:
             cycle = nx.find_cycle(G, orientation="original")
-            # Remove lowest-weight edge in cycle
-            min_edge = min(cycle, key=lambda e: G[e[0]][e[1]].get("weight", 1))
+            min_edge = min(
+                cycle,
+                key=lambda e: (G[e[0]][e[1]].get("weight", 1), e[0], e[1]),
+            )
             G.remove_edge(min_edge[0], min_edge[1])
             logger.info("Cycle broken: removed edge (%s -> %s)", min_edge[0], min_edge[1])
         except Exception:
             break
 
-    return list(G.edges())
+    return sorted(G.edges())
 
 
 # ------------------------------------------------------------------ #
@@ -310,12 +747,12 @@ def _build_subject_concepts(
     logger.info(
         "Extracting concepts for subject=%s from %d chunks...", subject_id, len(chunks)
     )
-    chunk_raw_map, raw_edges = _pass1_extract(chunks)
+    chunk_raw_map, raw_edges = _pass1_extract(chunks, subject_id=subject_id)
 
     all_raw_concepts = [c for c_list in chunk_raw_map.values() for c in c_list]
 
     logger.info("Canonicalizing %d raw concepts for subject=%s...", len(all_raw_concepts), subject_id)
-    name_to_cid, canonical_concepts = _pass2_canonicalize(all_raw_concepts)
+    name_to_cid, canonical_concepts = _pass2_canonicalize(all_raw_concepts, subject_id=subject_id)
 
     logger.info("Grouping %d concepts into topics for subject=%s...", len(canonical_concepts), subject_id)
     topics_list = _pass3_topics(canonical_concepts)
@@ -388,6 +825,104 @@ def build_subject_concepts(
 ) -> tuple[list[Chunk], dict, dict]:
     """Build concept tags, topics, and graph for one subject's chunks."""
     return _build_subject_concepts(chunks, normalize_subject_id(subject_id))
+
+
+def cleanup_existing_concepts(subject_id: str | None = None) -> dict:
+    """Normalize names and drop noise/incidental math from already-stored index data.
+
+    Idempotent startup hygiene for data extracted by older versions; keeps concept ids
+    stable for renamed concepts so mastery and history are preserved.
+    """
+    from app.config import settings
+    from app.ingestion.common import load_chunks, write_chunks
+
+    concepts_path = settings.CONCEPTS_PATH
+    graph_path = settings.GRAPH_PATH
+    chunks_path = settings.CHUNKS_PATH
+    if not concepts_path.exists():
+        return {"renamed": 0, "removed": 0, "chunks_updated": 0}
+
+    try:
+        all_concepts: dict[str, dict] = json.loads(concepts_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {"renamed": 0, "removed": 0, "chunks_updated": 0}
+    try:
+        graph: dict[str, Any] = (
+            json.loads(graph_path.read_text(encoding="utf-8")) if graph_path.exists()
+            else {"topics": [], "edges": [], "subject_ids": []}
+        )
+    except Exception:
+        graph = {"topics": [], "edges": [], "subject_ids": []}
+
+    target_subject = normalize_subject_id(subject_id) if subject_id else None
+    renamed = 0
+    removed_ids: set[str] = set()
+    for cid, cdata in list(all_concepts.items()):
+        sid = cdata.get("subject_id") or ""
+        if target_subject and sid != target_subject:
+            continue
+        old_name = str(cdata.get("name", ""))
+        new_name = normalize_concept_name(old_name)
+        if not new_name or is_noise_concept(new_name) or is_incidental_math(new_name, sid):
+            removed_ids.add(cid)
+            continue
+        if new_name != old_name:
+            cdata["name"] = new_name
+            renamed += 1
+    for cid in removed_ids:
+        all_concepts.pop(cid, None)
+
+    changed_chunks = False
+    chunks: list[Chunk] = load_chunks(chunks_path) if chunks_path.exists() else []
+    if removed_ids:
+        for chunk in chunks:
+            if target_subject and chunk.subject_id != target_subject:
+                continue
+            new_ids = [cid for cid in chunk.concept_ids if cid not in removed_ids]
+            if new_ids != chunk.concept_ids:
+                chunk.concept_ids = new_ids
+                if not new_ids:
+                    chunk.topic = None
+                changed_chunks = True
+        used_topics = {
+            cdata.get("topic") for cdata in all_concepts.values() if cdata.get("topic")
+        }
+        graph["edges"] = [
+            [u, v] for u, v in graph.get("edges", [])
+            if u in all_concepts and v in all_concepts
+        ]
+        # Keep a subject's topic entries only while some concept still uses them.
+        if target_subject:
+            graph["topics"] = [
+                t for t in graph.get("topics", [])
+                if t.get("subject_id") != target_subject or t.get("id") in used_topics
+            ]
+            if not any(cdata.get("subject_id") == target_subject for cdata in all_concepts.values()):
+                graph["subject_ids"] = [
+                    s for s in graph.get("subject_ids", []) if s != target_subject
+                ]
+        else:
+            graph["topics"] = [
+                t for t in graph.get("topics", []) if t.get("id") in used_topics
+            ]
+
+    if renamed or removed_ids:
+        tmp = concepts_path.with_name(concepts_path.name + ".tmp")
+        tmp.write_text(json.dumps(all_concepts, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(concepts_path)
+    if removed_ids:
+        tmp = graph_path.with_name(graph_path.name + ".tmp")
+        tmp.write_text(json.dumps(graph, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(graph_path)
+    if changed_chunks and chunks_path.exists():
+        write_chunks(chunks, chunks_path)
+    if renamed or removed_ids:
+        logger.info(
+            "Concept cleanup: renamed=%d removed=%d chunks_updated=%d",
+            renamed, len(removed_ids), len(chunks) if changed_chunks else 0,
+        )
+    return {"renamed": renamed, "removed": len(removed_ids),
+            "chunks_updated": len(chunks) if changed_chunks else 0}
 
 
 def build_concepts(chunks: list[Chunk]) -> tuple[list[Chunk], dict, dict]:

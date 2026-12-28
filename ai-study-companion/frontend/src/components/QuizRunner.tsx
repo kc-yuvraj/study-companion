@@ -61,6 +61,7 @@ export function QuizRunner({
   const [error, setError] = useState<string | null>(null)
   const [confirmSubmit, setConfirmSubmit] = useState(false)
   const [stepAnalysis, setStepAnalysis] = useState<Record<string, { loading: boolean; data?: VisionSteps; error?: string }>>({})
+  const [photoDrag, setPhotoDrag] = useState(false)
   const startedAt = useRef(Date.now())
   const photoRef = useRef<HTMLInputElement>(null)
 
@@ -90,8 +91,12 @@ export function QuizRunner({
 
   const analyzePhoto = async (file: File | null) => {
     if (!file) return
-    if (!['image/png', 'image/jpeg', 'image/jpg'].includes(file.type)) {
-      notify('Upload a PNG or JPG photo for step checking.')
+    const type = (file.type || '').toLowerCase()
+    const ext = file.name.toLowerCase().split('.').pop() || ''
+    const isImage = ['image/png', 'image/jpeg', 'image/jpg'].includes(type)
+      || (!type && ['png', 'jpg', 'jpeg'].includes(ext))
+    if (!isImage) {
+      notify('Drop a PNG or JPG image of your handwritten steps.')
       return
     }
     if (file.size > 8 * 1024 * 1024) {
@@ -277,6 +282,7 @@ export function QuizRunner({
             value={answers[q.id] || ''}
             onChange={setShort}
             onTranscript={appendShort}
+            onSubmit={requestSubmit}
             placeholder="Write your answer in your own words."
           />
         )}
@@ -284,11 +290,33 @@ export function QuizRunner({
         {q.type === 'numerical' && (
           <>
             <NumericFields parts={numeric[q.id] || emptyNumeric()} onChange={setNum} expectedUnit={q.unit} />
-            <div className="photo-work">
+            <div
+              className={`photo-work ${photoDrag ? 'is-dragover' : ''}`}
+              onDragOver={(e) => {
+                if (analysis?.loading) return
+                e.preventDefault()
+                e.dataTransfer.dropEffect = 'copy'
+                if (!photoDrag) setPhotoDrag(true)
+              }}
+              onDragLeave={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setPhotoDrag(false)
+              }}
+              onDrop={(e) => {
+                e.preventDefault()
+                setPhotoDrag(false)
+                if (analysis?.loading) return
+                const files = Array.from(e.dataTransfer.files || [])
+                if (!files.length) {
+                  notify('Drop a PNG or JPG image of your handwritten steps.')
+                  return
+                }
+                void analyzePhoto(files[0])
+              }}
+            >
               <div className="photo-work-head">
                 <div>
                   <strong><Camera size={16} /> Check your handwritten working</strong>
-                  <p className="muted small">Optional: upload a PNG or JPG of your steps. Enter the final value and unit above too.</p>
+                  <p className="muted small">Optional: upload or drop a PNG/JPG of your steps. Enter the final value and unit above too.</p>
                 </div>
                 <button type="button" className="btn btn-ghost btn-sm" onClick={() => photoRef.current?.click()} disabled={analysis?.loading}>
                   {analysis?.loading ? <><Loader2 size={15} className="spin" /> Reading…</> : 'Upload steps'}
@@ -298,6 +326,7 @@ export function QuizRunner({
                   onChange={(e) => { void analyzePhoto(e.target.files?.[0] || null); e.target.value = '' }}
                 />
               </div>
+              {photoDrag && <span className="photo-drop-hint">Drop your working image here to check it</span>}
               {analysis?.error && (
                 <div className="inline-alert">
                   <AlertTriangle size={16} />

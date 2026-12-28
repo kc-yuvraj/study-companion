@@ -222,6 +222,46 @@ def build_quiz(req: QuizCreate) -> QuizOut:
                     if selected_q.cluster_id:
                         picked_clusters.add(selected_q.cluster_id)
 
+    # Last-resort fill: if the unseen pool is exhausted, reuse previously seen questions
+    # (distinct question/cluster) so the student still gets the requested quiz length.
+    if len(picked_questions) < req.n_questions and candidate_cids:
+        picked_ids = {q.id for q in picked_questions}
+        picked_clusters_now = {q.cluster_id for q in picked_questions if q.cluster_id}
+        missing = req.n_questions - len(picked_questions)
+        fallback_pool = db.query_questions(
+            concepts=candidate_cids,
+            types=req.types,
+            exclude_clusters=picked_clusters_now or None,
+            limit=max(10, missing * 4),
+            subject_id=req.subject_id,
+        )
+        random.shuffle(fallback_pool)
+        seen_reused = 0
+        for q in fallback_pool:
+            if len(picked_questions) >= req.n_questions:
+                break
+            if q.id in picked_ids:
+                continue
+            if q.cluster_id and q.cluster_id in picked_clusters_now:
+                continue
+            picked_questions.append(q)
+            picked_ids.add(q.id)
+            if q.cluster_id:
+                picked_clusters_now.add(q.cluster_id)
+            if q.cluster_id in seen_clusters:
+                seen_reused += 1
+        if seen_reused:
+            logger.info(
+                "Quiz for student %s: reused %d previously seen question(s) after exhausting unseen bank",
+                req.student_id, seen_reused,
+            )
+        if len(picked_questions) < req.n_questions:
+            logger.warning(
+                "Quiz for student %s: only %d/%d questions available for subject=%s scope=%s",
+                req.student_id, len(picked_questions), req.n_questions,
+                req.subject_id, req.scope.model_dump(),
+            )
+
     # Ordering: easy -> hard for practice; shuffle for exam
     if req.mode == "exam":
         random.shuffle(picked_questions)

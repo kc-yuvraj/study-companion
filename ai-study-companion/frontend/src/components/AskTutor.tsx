@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowUp, CheckCircle2, ImagePlus, Lightbulb, MessageCircle, Send, X, XCircle,
+  ArrowUp, CheckCircle2, ImagePlus, Lightbulb, MessageCircle, Send, Trash2, X, XCircle,
 } from 'lucide-react'
 import { api } from '../api'
 import type {
@@ -21,21 +21,29 @@ interface AskTutorProps {
   notify: (message: string) => void
 }
 
-const SUGGESTIONS: Record<string, string[]> = {
-  thermodynamics: [
-    'Why can entropy decrease in a refrigerator?',
-    'What is the Carnot efficiency limit?',
-    'Explain Boltzmann entropy in simple words.',
-  ],
-  calculus: [
-    'Why does the chain rule multiply by the inner derivative?',
-    'What is the limit definition of a derivative?',
-    'How do I find an absolute maximum on a closed interval?',
-  ],
-  default: [
-    'Explain the main idea of the first page in simple words.',
-    'What is the most common mistake in this topic?',
-  ],
+const SUGGESTION_TEMPLATES: ((name: string) => string)[] = [
+  (name) => `Explain ${name} in simple words.`,
+  (name) => `Give me an example of ${name}.`,
+  (name) => `What is the most common mistake with ${name}?`,
+]
+
+const FALLBACK_SUGGESTIONS = [
+  'Explain the main idea of this topic in simple words.',
+  'What is the most common mistake in this topic?',
+]
+
+function buildSuggestions(names: string[]): string[] {
+  const unique: string[] = []
+  const seen = new Set<string>()
+  names.forEach((raw) => {
+    const name = raw.trim()
+    const key = name.toLowerCase()
+    if (!name || seen.has(key)) return
+    seen.add(key)
+    unique.push(name)
+  })
+  if (unique.length === 0) return []
+  return SUGGESTION_TEMPLATES.map((template, i) => template(unique[i % unique.length]))
 }
 
 interface CheckCardProps {
@@ -100,7 +108,14 @@ function CheckQuestionCard({ question, quizId, onOpenSource, onRefresh, notify }
         </div>
       )}
       {!result && question.type === 'short' && (
-        <ShortAnswerField value={answer} onChange={setAnswer} onTranscript={(t) => setAnswer((v) => `${v}${v ? ' ' : ''}${t}`)} disabled={busy} placeholder="Answer in a sentence or two…" />
+        <ShortAnswerField
+          value={answer}
+          onChange={setAnswer}
+          onTranscript={(t) => setAnswer((v) => `${v}${v ? ' ' : ''}${t}`)}
+          onSubmit={() => void submit()}
+          disabled={busy}
+          placeholder="Answer in a sentence or two…"
+        />
       )}
       {!result && question.type === 'numerical' && (
         <NumericFields parts={parts} onChange={setParts} expectedUnit={question.unit} disabled={busy} />
@@ -183,24 +198,65 @@ export function AskTutor({ studentId, subjects, initialSubjectId, onOpenSource, 
   const [imageFile, setImageFile] = useState<File | null>(null)
   const [imagePreview, setImagePreview] = useState<string | null>(null)
   const [imageError, setImageError] = useState<string | null>(null)
+  const [conceptSuggestions, setConceptSuggestions] = useState<string[]>([])
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const fileRef = useRef<HTMLInputElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
+  const objectUrlsRef = useRef<Set<string>>(new Set())
+
+  const revokeObjectUrl = (url: string | null | undefined) => {
+    if (!url || !objectUrlsRef.current.has(url)) return
+    URL.revokeObjectURL(url)
+    objectUrlsRef.current.delete(url)
+  }
 
   useEffect(() => {
     if (initialSubjectId) setSubjectId(initialSubjectId)
   }, [initialSubjectId])
 
   useEffect(() => {
+    // If the selected subject is removed, completed, or otherwise no longer active, reset the scope.
+    if (subjectId !== null && !enrolled.some((s) => s.subject_id === subjectId)) {
+      setSubjectId(enrolled[0]?.subject_id ?? null)
+    }
+  }, [enrolled, subjectId])
+
+  useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
   }, [messages, busy])
 
+  useEffect(() => () => {
+    objectUrlsRef.current.forEach((url) => URL.revokeObjectURL(url))
+    objectUrlsRef.current.clear()
+  }, [])
+
   const subject = useMemo(() => enrolled.find((s) => s.subject_id === subjectId) || null, [enrolled, subjectId])
-  const suggestions = SUGGESTIONS[subjectId || ''] || SUGGESTIONS.default
+
+  useEffect(() => {
+    if (!subjectId) {
+      setConceptSuggestions([])
+      return
+    }
+    let alive = true
+    setConceptSuggestions([])
+    api.getGraph(subjectId, studentId)
+      .then((graph) => {
+        if (!alive) return
+        const names = (graph.nodes || [])
+          .slice()
+          .sort((a, b) => (a.mastery ?? 0.3) - (b.mastery ?? 0.3))
+          .map((node) => node.name)
+        setConceptSuggestions(buildSuggestions(names))
+      })
+      .catch(() => { if (alive) setConceptSuggestions([]) })
+    return () => { alive = false }
+  }, [subjectId, studentId, subject?.n_concepts, subject?.n_chunks])
+
+  const suggestions = conceptSuggestions.length > 0 ? conceptSuggestions : FALLBACK_SUGGESTIONS
 
   const pickImage = (file: File | null) => {
-    if (imagePreview) URL.revokeObjectURL(imagePreview)
     if (!file) {
+      revokeObjectUrl(imagePreview)
       setImageFile(null); setImagePreview(null); setImageError(null)
       return
     }
@@ -212,29 +268,47 @@ export function AskTutor({ studentId, subjects, initialSubjectId, onOpenSource, 
       setImageError('Image must be under 8 MB.')
       return
     }
+    revokeObjectUrl(imagePreview)
+    const url = URL.createObjectURL(file)
+    objectUrlsRef.current.add(url)
     setImageError(null)
     setImageFile(file)
-    setImagePreview(URL.createObjectURL(file))
+    setImagePreview(url)
+  }
+
+  const clearChat = () => {
+    if (busy) return
+    objectUrlsRef.current.forEach((url) => URL.revokeObjectURL(url))
+    objectUrlsRef.current.clear()
+    setMessages([])
+    setInput('')
+    setImageFile(null)
+    setImagePreview(null)
+    setImageError(null)
+    inputRef.current?.focus()
   }
 
   const send = async (textOverride?: string) => {
-    const question = (textOverride ?? input).trim() || (imageFile ? 'Explain what this image shows.' : '')
+    // A suggestion click sends only the suggestion text, never a currently attached image.
+    const useImage = !textOverride && !!imageFile
+    const question = (textOverride ?? input).trim() || (useImage ? 'Explain what this image shows.' : '')
     if (!question || busy) return
     if (!textOverride) setInput('')
     const history = messages.filter((m) => !m.error && !m.pending).slice(-8).map((m) => ({
       role: m.role, content: m.content,
     }))
     const userMsg: ChatMessage = {
-      id: uid('msg'), role: 'user', content: question, imageUrl: imagePreview,
+      id: uid('msg'), role: 'user', content: question,
+      imageUrl: useImage ? imagePreview : undefined,
     }
     setMessages((prev) => [...prev, userMsg])
     const pendingId = uid('msg')
     setMessages((prev) => [...prev, { id: pendingId, role: 'assistant', content: '', pending: true }])
     setBusy(true)
-    const file = imageFile
-    if (!textOverride) {
-      setImageFile(null)
+    const file = useImage ? imageFile : null
+    if (useImage) {
       // Keep preview URL alive for the user message; the composer preview is cleared.
+      setImageFile(null)
       setImagePreview(null)
     }
     try {
@@ -296,6 +370,15 @@ export function AskTutor({ studentId, subjects, initialSubjectId, onOpenSource, 
             All subjects
           </button>
         </div>
+        <button
+          type="button"
+          className="btn btn-quiet btn-sm clear-chat-button"
+          onClick={clearChat}
+          disabled={busy || (messages.length === 0 && !imageFile && !input.trim())}
+          title="Clear this conversation and start a new one"
+        >
+          <Trash2 size={14} /> Clear chat
+        </button>
       </div>
 
       <div className="chat-scroll">

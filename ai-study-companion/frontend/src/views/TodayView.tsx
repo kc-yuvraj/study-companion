@@ -59,16 +59,23 @@ function WeekStreak({ dashboard }: { dashboard: DashboardData }) {
 }
 
 function SubjectCard({ subject, onStartTeach }: { subject: SubjectSummary; onStartTeach: (conceptId?: string, subjectId?: string) => void }) {
+  const started = (subject.studied_count ?? 0) > 0 || (subject.n_attempts ?? 0) > 0
+  const conceptCount = subject.n_concepts
+  const statusText = started
+    ? `${pct(subject.mastery)} mastery · ${subject.n_mastered} of ${conceptCount} concepts strong`
+    : conceptCount > 0
+      ? `Not started · ${conceptCount} concept${conceptCount === 1 ? '' : 's'} to cover`
+      : 'Not started · upload notes to add concepts'
   return (
     <article className="subject-card" style={{ ['--subject-color' as string]: subject.color }}>
       <div className="subject-card-top">
         <span className="kicker">{subject.days_to_exam != null ? examCountdown(subject.days_to_exam) : 'Self-paced'}</span>
         <h3>{subject.name}</h3>
       </div>
-      <ProgressBar value={subject.mastery} thin />
+      <ProgressBar value={started ? subject.mastery : 0} thin />
       <div className="subject-card-meta">
-        <span>{pct(subject.mastery)} mastery · {subject.n_mastered} of {subject.n_concepts} concepts strong</span>
-        {subject.exam_date && <span>{shortDate(subject.exam_date)}</span>}
+        <span>{statusText}</span>
+        {subject.exam_date && <span className="subject-card-date">{shortDate(subject.exam_date)}</span>}
       </div>
       <div className="subject-card-foot">
         <button className="text-button" onClick={() => onStartTeach(undefined, subject.subject_id)}>
@@ -226,7 +233,6 @@ export function TodayView({ dashboard, onStartTeach, onTeachBack, onGo, onOpenBa
         <div>
           <p className="kicker">{dateLabel}</p>
           <h1>{greeting()}, {dashboard.student.name}</h1>
-          <p className="lede">Your next session and this week’s schedule.</p>
         </div>
       </header>
 

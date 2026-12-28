@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
-  BookOpen, CheckCircle2, ClipboardCheck, Info, LayoutDashboard, RefreshCw, XCircle,
+  BookOpen, CheckCircle2, ClipboardCheck, Info, LayoutDashboard, RefreshCw, Settings, XCircle,
 } from 'lucide-react'
 import { api, DEMO_STUDENT_ID } from './api'
 import type { BacklogItem, Citation, DashboardData, ViewName } from './types'
@@ -10,6 +10,8 @@ import { PracticeView } from './views/PracticeView'
 import { SourceModal } from './components/SourceModal'
 import { BacklogDrawer } from './components/BacklogDrawer'
 import { SubjectsModal } from './components/SubjectsModal'
+import { ProfilePanel } from './components/ProfilePanel'
+import { SettingsModal } from './components/SettingsModal'
 
 const NAV_ITEMS: { id: ViewName; label: string; icon: React.ReactNode }[] = [
   { id: 'today', label: 'Today', icon: <LayoutDashboard size={18} /> },
@@ -28,10 +30,15 @@ export default function App() {
   const [initialLoading, setInitialLoading] = useState(true)
   const [backlogOpen, setBacklogOpen] = useState(false)
   const [subjectsOpen, setSubjectsOpen] = useState(false)
+  const [profileOpen, setProfileOpen] = useState(false)
+  const [settingsOpen, setSettingsOpen] = useState(false)
   const [sourceCitation, setSourceCitation] = useState<Citation | null>(null)
   const [tutorIntent, setTutorIntent] = useState<TutorIntent | null>(null)
   const [toast, setToast] = useState<ToastState | null>(null)
   const toastTimer = useRef<number | null>(null)
+  const backlogRef = useRef<BacklogItem[]>([])
+
+  useEffect(() => { backlogRef.current = backlog }, [backlog])
 
   const notify = useCallback((message: string, tone: ToastState['tone'] = 'info') => {
     if (toastTimer.current) window.clearTimeout(toastTimer.current)
@@ -39,14 +46,16 @@ export default function App() {
     toastTimer.current = window.setTimeout(() => setToast(null), 4200)
   }, [])
 
-  const refreshDashboard = useCallback(async (silent = true) => {
+  const refreshDashboard = useCallback(async (silent = true): Promise<BacklogItem[] | null> => {
     try {
       const [dash, items] = await Promise.all([api.getDashboard(DEMO_STUDENT_ID), api.getBacklog(DEMO_STUDENT_ID)])
       setDashboard(dash)
       setBacklog(items)
       setLoadError(null)
+      return items
     } catch (err) {
       if (!silent) notify(err instanceof Error ? err.message : 'Could not refresh your data.')
+      return null
     }
   }, [notify])
 
@@ -88,9 +97,27 @@ export default function App() {
   }, [])
 
   const resolveBacklog = useCallback(async () => {
-    await refreshDashboard(true)
-    notify(backlog.length <= 1 ? 'Backlog cleared.' : 'Backlog item cleared.', 'success')
-  }, [backlog.length, notify, refreshDashboard])
+    const items = await refreshDashboard(true)
+    if (items) {
+      notify(items.length === 0 ? 'Backlog cleared.' : 'Backlog item cleared.', 'success')
+      return
+    }
+    // Refresh failed; optimistically drop one item locally without relying on stale closure state.
+    const remaining = Math.max(0, backlogRef.current.length - 1)
+    setBacklog((prev) => prev.slice(1))
+    notify(remaining === 0 ? 'Backlog cleared.' : 'Backlog item cleared.', 'success')
+  }, [notify, refreshDashboard])
+
+  const revisitBacklogItem = useCallback((item: BacklogItem) => {
+    setBacklogOpen(false)
+    if (item.concept_id) {
+      openTeach(item.concept_id, item.subject_id || undefined)
+    } else if (item.subject_id) {
+      openTeach(undefined, item.subject_id)
+    } else {
+      go('today')
+    }
+  }, [go, openTeach])
 
   if (initialLoading && !dashboard) {
     return (
@@ -109,9 +136,8 @@ export default function App() {
         <h1>Cannot reach Study Companion</h1>
         <p>{loadError || 'The backend server is not responding.'}</p>
         <div className="error-help">
-          <strong>Start the backend from the project terminal:</strong>
-          <code>cd ai-study-companion\backend</code>
-          <code>..\..\.venv\Scripts\python.exe -m uvicorn app.main:app --port 8000</code>
+          <strong>Start the Study Companion backend</strong>
+          <span>Run the backend server from its project folder, then confirm it is listening on the API port (default 8000).</span>
         </div>
         <button
           className="btn btn-primary"
@@ -130,7 +156,6 @@ export default function App() {
     )
   }
 
-  const live = dashboard.online_mode.mode === 'live'
   const initials = dashboard.student.name.slice(0, 1).toUpperCase()
 
   return (
@@ -157,11 +182,26 @@ export default function App() {
         </nav>
 
         <div className="topbar-right">
-          <span className={`conn-dot ${live ? 'is-live' : ''}`} title={live ? 'AI provider connected' : 'Local mode'} aria-label={live ? 'AI provider connected' : 'Local mode'} />
-          <span className="user-chip">
+          <button
+            type="button"
+            className="user-chip"
+            onClick={() => { setSettingsOpen(false); setProfileOpen((v) => !v) }}
+            aria-expanded={profileOpen}
+            aria-haspopup="dialog"
+            title="Open profile"
+          >
             <span className="user-avatar">{initials}</span>
-            {dashboard.student.name}
-          </span>
+            <span className="user-name">{dashboard.student.name}</span>
+          </button>
+          <button
+            type="button"
+            className="icon-button settings-trigger"
+            onClick={() => { setProfileOpen(false); setSettingsOpen(true) }}
+            aria-label="Open settings"
+            title="Settings"
+          >
+            <Settings size={18} />
+          </button>
         </div>
       </header>
 
@@ -185,7 +225,7 @@ export default function App() {
               subjects={dashboard.subjects}
               intent={tutorIntent}
               onOpenSource={setSourceCitation}
-              onRefresh={() => refreshDashboard(true)}
+              onRefresh={() => { void refreshDashboard(true) }}
               onGoToday={() => go('today')}
               notify={notify}
             />
@@ -197,9 +237,10 @@ export default function App() {
             studentId={DEMO_STUDENT_ID}
             subjects={dashboard.subjects}
             onOpenSource={setSourceCitation}
-            onRefresh={() => refreshDashboard(true)}
+            onRefresh={() => { void refreshDashboard(true) }}
             onGo={go}
             onTeachBack={openTeachBack}
+            onTeachMe={(conceptId) => openTeach(conceptId)}
             onOpenSubjects={() => setSubjectsOpen(true)}
             notify={notify}
           />
@@ -226,6 +267,7 @@ export default function App() {
         items={backlog}
         onClose={() => setBacklogOpen(false)}
         onResolved={() => resolveBacklog()}
+        onRevisit={revisitBacklogItem}
         onError={(m) => notify(m)}
       />
 
@@ -233,7 +275,29 @@ export default function App() {
         open={subjectsOpen}
         studentId={DEMO_STUDENT_ID}
         onClose={() => setSubjectsOpen(false)}
-        onChanged={() => refreshDashboard(true)}
+        onChanged={() => { void refreshDashboard(true) }}
+        notify={notify}
+      />
+
+      <ProfilePanel
+        open={profileOpen}
+        studentId={DEMO_STUDENT_ID}
+        studentName={dashboard.student.name}
+        subjects={dashboard.subjects}
+        onClose={() => setProfileOpen(false)}
+        onOpenSubjects={() => { setProfileOpen(false); setSubjectsOpen(true) }}
+        onUpdated={() => { void refreshDashboard(true) }}
+        notify={notify}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        studentId={DEMO_STUDENT_ID}
+        studentName={dashboard.student.name}
+        dailyMinutes={dashboard.student.daily_minutes ?? 60}
+        onlineMode={dashboard.online_mode}
+        onClose={() => setSettingsOpen(false)}
+        onUpdated={() => { void refreshDashboard(true) }}
         notify={notify}
       />
 

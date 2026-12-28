@@ -10,6 +10,7 @@ from app.assessment import grade as grade_module
 from app.assessment.grade import _GradePoint, grade_answer
 from app.config import settings
 from app.ingestion.common import load_chunks
+from app.learner import profile as learner_profile
 from app.main import app
 from app.retrieval.search import retrieve
 from app.schemas import QuestionFull
@@ -497,7 +498,7 @@ def test_teach_back_live_verifies_quotes_and_uses_gen(monkeypatch):
 
     monkeypatch.setattr(teach_back_module, "llm_available", lambda role="gen": True)
     monkeypatch.setattr(teach_back_module, "chat_json", fake_chat_json)
-    monkeypatch.setattr(teach_back_module, "_lesson_or_default", lambda *_: fake_lesson)
+    monkeypatch.setattr(teach_back_module, "lesson_or_default", lambda *_: fake_lesson)
     with TestClient(app) as c:
         sid = _new_student(c, "Teach Back Live")
         _enroll(c, sid, ("thermodynamics",))
@@ -510,6 +511,283 @@ def test_teach_back_live_verifies_quotes_and_uses_gen(monkeypatch):
         # Only the verbatim supported point counts, not the LLM's unsupported claim.
         assert r.json()["rubric_coverage"] == 0.5
         assert r.json()["evaluation_mode"] == "live_llm"
+
+
+def test_zero_attempt_subject_is_not_started_and_weak_topics_exclude_untouched():
+    with TestClient(app) as c:
+        sid = _new_student(c, "Fresh Subject Test")
+        _enroll(c, sid, ("thermodynamics",))
+        subs = c.get(f"/subjects?student_id={sid}").json()
+        thermo = next(s for s in subs if s["subject_id"] == "thermodynamics")
+        assert thermo["studied_count"] == 0
+        assert thermo["n_attempts"] == 0
+        assert thermo["mastery"] == 0.0
+        assert thermo["started"] is False
+        dash = c.get(f"/dashboard/{sid}").json()
+        assert dash["weak_concepts"] == []
+        assert dash["stuck"] is None
+
+        # One genuine attempt makes the concept eligible, but an untouched prior is not "weak".
+        db.upsert_mastery(sid, "thermo__carnot", 0.2, n_attempts=1, n_correct=0, streak=0,
+                          last_seen="2026-12-28T00:00:00+00:00")
+        dash2 = c.get(f"/dashboard/{sid}").json()
+        weak_ids = {w["concept_id"] for w in dash2["weak_concepts"]}
+        assert "thermo__carnot" in weak_ids
+        carnot = next(w for w in dash2["weak_concepts"] if w["concept_id"] == "thermo__carnot")
+        assert carnot["n_attempts"] == 1
+        untouched = {"thermo__energy", "thermo__entropy", "thermo__boltzmann", "thermo__free_energy"}
+        assert not (set(weak_ids) & untouched)
+        assert all(p["concept_id"] not in untouched for p in carnot["weak_prerequisites"])
+        subs2 = c.get(f"/subjects?student_id={sid}").json()
+        thermo2 = next(s for s in subs2 if s["subject_id"] == "thermodynamics")
+        assert thermo2["studied_count"] == 1 and thermo2["started"] is True
+
+
+def test_delete_resource_removes_files_chunks_concepts_and_index():
+    import pymupdf
+
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text(
+        (72, 72),
+        "Aldol condensation forms a carbon-carbon bond between an enolate and a carbonyl compound. "
+        "The enolate attacks the carbonyl carbon and the product loses water during dehydration.",
+        fontsize=11,
+    )
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    with TestClient(app) as c:
+        r = c.post("/ingest", files={"file": ("aldol_notes.pdf", pdf_bytes, "application/pdf")},
+                   data={"subject_id": "Organic Delete Test"})
+        assert r.status_code == 200, r.text
+        assert c.get(f"/ingest/{r.json()['job_id']}").json()["status"] == "done"
+        sid = "organic_delete_test"
+        assert any(f["subject_id"] == sid and f["source"] == "aldol_notes.pdf"
+                   for f in c.get("/library").json())
+        assert (settings.UPLOAD_DIR / sid / "aldol_notes.pdf").exists()
+        assert c.get("/graph", params={"subject_id": sid}).json()["nodes"]
+
+        r = c.delete(f"/library/{sid}/aldol_notes.pdf")
+        assert r.status_code == 200, r.text
+        assert r.json()["deleted_chunks"] >= 1
+        assert not any(f["subject_id"] == sid for f in c.get("/library").json())
+        assert not (settings.UPLOAD_DIR / sid / "aldol_notes.pdf").exists()
+        assert all(ch.subject_id != sid for ch in load_chunks(settings.CHUNKS_PATH))
+        assert c.get("/graph", params={"subject_id": sid}).json()["nodes"] == []
+        r404 = c.delete(f"/library/{sid}/aldol_notes.pdf")
+        assert r404.status_code == 404
+
+
+def test_delete_subject_with_resources_and_upload_size_guard(monkeypatch):
+    import pymupdf
+
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text(
+        (72, 72),
+        "Photosynthesis converts light energy into chemical energy stored in glucose molecules "
+        "inside chloroplasts using chlorophyll pigments and releasing oxygen.",
+        fontsize=11,
+    )
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    with TestClient(app) as c:
+        sid = _new_student(c, "Delete Subject Test")
+        r = c.post(f"/students/{sid}/subjects", json={"name": "Plant Delete Test"})
+        assert r.status_code == 200
+        subject_id = "plant_delete_test"
+        r = c.post("/ingest", files={"file": ("plant.pdf", pdf_bytes, "application/pdf")},
+                   data={"subject_id": subject_id})
+        assert c.get(f"/ingest/{r.json()['job_id']}").json()["status"] == "done"
+
+        # Deleting without the flag removes enrollment only and keeps resources.
+        r = c.delete(f"/students/{sid}/subjects/{subject_id}")
+        assert r.status_code == 200
+        assert any(f["subject_id"] == subject_id for f in c.get("/library").json())
+        assert (settings.UPLOAD_DIR / subject_id / "plant.pdf").exists()
+
+        # Re-enroll, then delete with resources.
+        c.post(f"/students/{sid}/subjects", json={"subject_id": subject_id})
+        r = c.delete(f"/students/{sid}/subjects/{subject_id}?delete_resources=true")
+        assert r.status_code == 200
+        assert not any(f["subject_id"] == subject_id for f in c.get("/library").json())
+        assert not (settings.UPLOAD_DIR / subject_id).exists()
+        assert all(ch.subject_id != subject_id for ch in load_chunks(settings.CHUNKS_PATH))
+
+        monkeypatch.setattr(settings, "MAX_UPLOAD_MB", 1)
+        too_big = b"%PDF-1.4\n" + b"x" * (1024 * 1024 + 100)
+        r = c.post("/ingest", files={"file": ("too_big.pdf", too_big, "application/pdf")},
+                   data={"subject_id": "size_guard_test"})
+        assert r.status_code == 413
+        assert "MB" in r.json()["detail"]
+        assert not any(f["source"] == "too_big.pdf" for f in c.get("/library").json())
+
+
+def test_concept_name_normalization_and_noise_filters():
+    from app.ingestion.concepts import (
+        is_incidental_math,
+        is_noise_concept,
+        normalize_concept_name,
+    )
+
+    assert normalize_concept_name("Sn2_Rate") == "SN2 Rate"
+    assert normalize_concept_name("Steric_Hindrance") == "Steric Hindrance"
+    assert normalize_concept_name("Mechanism_Prediction") == "Mechanism Prediction"
+    assert normalize_concept_name("Zaitsev'S Rule") == "Zaitsev's Rule"
+    assert normalize_concept_name("B-Elimination") == "β-Elimination"
+    assert normalize_concept_name("Acidity Of B Hydrogen") == "Acidity of β-Hydrogen"
+    for noise in ("Examples", "Reaction", "Base", "Mechanism", "Substitution", "Oxygen", "Carbon", "Stability"):
+        assert is_noise_concept(noise) is True
+    assert is_noise_concept("Entropy") is False
+    assert is_incidental_math("Partial Fractions", "photochem") is True
+    assert is_incidental_math("Partial Fractions", "calculus") is False
+
+
+def test_second_upload_merges_new_concepts_and_preserves_existing_ids():
+    import pymupdf
+
+    def make_pdf(text: str) -> bytes:
+        doc = pymupdf.open()
+        page = doc.new_page()
+        page.insert_text((72, 72), text, fontsize=11)
+        data = doc.tobytes()
+        doc.close()
+        return data
+
+    with TestClient(app) as c:
+        sid = "merge_upload_test"
+        r = c.post("/ingest", files={"file": ("first_notes.pdf", make_pdf(
+            "Kinetics studies how fast reactions proceed and how concentration changes with time."
+        ), "application/pdf")}, data={"subject_id": sid})
+        assert c.get(f"/ingest/{r.json()['job_id']}").json()["status"] == "done"
+        first_nodes = {n["id"]: n for n in c.get("/graph", params={"subject_id": sid}).json()["nodes"]}
+        assert first_nodes
+
+        r = c.post("/ingest", files={"file": ("second_notes.pdf", make_pdf(
+            "Catalysts lower activation energy and increase the rate of a chemical reaction."
+        ), "application/pdf")}, data={"subject_id": sid})
+        assert c.get(f"/ingest/{r.json()['job_id']}").json()["status"] == "done"
+        second_nodes = {n["id"]: n for n in c.get("/graph", params={"subject_id": sid}).json()["nodes"]}
+        # Existing concept ids are preserved and a new concept from the second file is merged in.
+        assert set(first_nodes).issubset(second_nodes)
+        assert len(second_nodes) >= len(first_nodes) + 1
+        chunks = [ch for ch in load_chunks(settings.CHUNKS_PATH) if ch.subject_id == sid]
+        assert all(ch.concept_ids for ch in chunks)
+        for concept_id in first_nodes:
+            assert any(concept_id in ch.concept_ids for ch in chunks)
+
+
+def test_attach_untagged_chunks_requires_positive_overlap():
+    from app.api.ingest import _attach_untagged_chunks
+    from app.schemas import Chunk
+
+    concepts = {
+        "s__entropy": {"name": "Entropy", "topic": "s__general", "chunk_ids": []},
+        "s__enthalpy": {"name": "Enthalpy", "topic": "s__general", "chunk_ids": []},
+    }
+    unrelated = Chunk(
+        id="aaaaaaaa", subject_id="s", text="Photosynthesis uses light in chloroplasts.",
+        type="pdf", source="s/a.pdf", source_title="A", location={"page": 1},
+        topic=None, concept_ids=[],
+    )
+    related = Chunk(
+        id="bbbbbbbb", subject_id="s", text="Entropy increases when energy is dispersed.",
+        type="pdf", source="s/a.pdf", source_title="A", location={"page": 2},
+        topic=None, concept_ids=[],
+    )
+    assert _attach_untagged_chunks([unrelated, related], concepts) is True
+    assert unrelated.concept_ids == []
+    assert related.concept_ids == ["s__entropy"]
+    assert related.topic == "s__general"
+
+
+def test_library_lists_zero_chunk_files_and_rejects_bad_delete_paths():
+    with TestClient(app) as c:
+        ghost_dir = settings.UPLOAD_DIR / "ghost_subject"
+        ghost_dir.mkdir(parents=True, exist_ok=True)
+        ghost_file = ghost_dir / "failed.pdf"
+        ghost_file.write_bytes(b"%PDF-1.4 failed")
+        incoming = settings.UPLOAD_DIR / "_incoming"
+        incoming.mkdir(parents=True, exist_ok=True)
+        hidden_file = incoming / "hidden.pdf"
+        hidden_file.write_bytes(b"%PDF-1.4 hidden")
+        try:
+            lib = c.get("/library").json()
+            entry = next((f for f in lib if f["subject_id"] == "ghost_subject"
+                          and f["source"] == "failed.pdf"), None)
+            assert entry is not None and entry["n_chunks"] == 0
+            assert not any(f["source"] == "hidden.pdf" for f in lib)
+
+            r = c.delete("/library", params={"subject_id": "ghost_subject", "filename": "../secret.pdf"})
+            assert r.status_code == 400
+            r = c.delete("/library/ghost_subject/..%2Fsecret.pdf")
+            assert r.status_code == 400
+
+            r = c.delete("/library/ghost_subject/failed.pdf")
+            assert r.status_code == 200, r.text
+            assert not ghost_file.exists()
+        finally:
+            hidden_file.unlink(missing_ok=True)
+            ghost_file.unlink(missing_ok=True)
+            try:
+                ghost_dir.rmdir()
+            except OSError:
+                pass
+
+
+def test_files_route_blocks_staging_and_serves_safe_uploads():
+    with TestClient(app) as c:
+        safe = settings.UPLOAD_DIR / "safe_test_file.pdf"
+        safe.write_bytes(b"%PDF-1.4 safe")
+        staging = settings.UPLOAD_DIR / "_incoming" / "secret_test.pdf"
+        staging.parent.mkdir(parents=True, exist_ok=True)
+        staging.write_bytes(b"%PDF-1.4 secret")
+        try:
+            assert c.get("/files/safe_test_file.pdf").status_code == 200
+            assert c.get("/files/_incoming/secret_test.pdf").status_code == 404
+            assert c.get("/files/%2e%2e/README.md").status_code == 404
+            assert c.get("/files/..%5CREADME.md").status_code == 404
+        finally:
+            safe.unlink(missing_ok=True)
+            staging.unlink(missing_ok=True)
+
+
+def test_delete_subject_progress_cascades_only_when_resources_deleted():
+    sid = "s_progress_cascade_test"
+    if db.get_student(sid) is None:
+        db.create_student(sid, "Cascade Test", None, 60, {})
+    subject = "cascade_subject"
+    concept = "cascade_subject__concept"
+    db.upsert_mastery(sid, concept, 0.4, 2, 1, 0, "2026-12-28T00:00:00+00:00")
+    db.create_backlog_item(sid, activity_type="review", title="Review cascade", subject_id=subject,
+                           concept_id=concept)
+    db.add_activity(sid, "review", subject_id=subject, concept_id=concept, minutes=5)
+    db.create_teachback_session("tb_cascade_test", sid, concept, subject, "explanation",
+                                [], [], 0.0, "?", [])
+    db.create_teach_plan("tp_cascade_test", sid, [subject], [concept], [
+        {"step_type": "lesson", "concept_id": concept, "subject_id": subject, "title": "Learn"},
+    ])
+    counts = db.delete_subject_progress(sid, subject, {concept})
+    assert counts["mastery"] >= 1
+    assert counts["teachback_sessions"] >= 1
+    assert counts["teach_plans"] >= 1
+    assert counts["backlog_items"] >= 1
+    assert counts["study_activity"] >= 1
+    assert db.get_mastery(sid).get(concept) is None
+    assert db.get_teach_plan("tp_cascade_test", sid) is None
+    assert all(r["subject_id"] != subject for r in db.get_recent_activity(sid, limit=20))
+    assert db.get_teachback_session("tb_cascade_test") is None
+    assert all(item.get("subject_id") != subject for item in db.get_backlog(sid, include_done=True))
+
+
+def test_self_levels_used_for_uninitialized_concept_topic():
+    sid = "s_self_level_topic_test"
+    if db.get_student(sid) is None:
+        db.create_student(sid, "Self Level Test", None, 60, {"calc__limits": "confident"})
+    masteries = learner_profile.get_concept_masteries(sid, ["calc__limits"])
+    assert masteries["calc__limits"] == 0.55
 
 
 def test_teach_back_llm_failure_returns_502_without_activity(monkeypatch):

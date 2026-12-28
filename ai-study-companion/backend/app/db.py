@@ -132,6 +132,7 @@ def init_db() -> None:
                 priority    REAL DEFAULT 1.0,
                 daily_minutes INT DEFAULT 45,
                 status      TEXT DEFAULT 'active',
+                display_name TEXT,
                 created_at  TEXT,
                 PRIMARY KEY(student_id, subject_id)
             );
@@ -214,6 +215,8 @@ def init_db() -> None:
         subj_cols = {row[1] for row in conn.execute("PRAGMA table_info(student_subjects)").fetchall()}
         if "status" not in subj_cols:
             conn.execute("ALTER TABLE student_subjects ADD COLUMN status TEXT DEFAULT 'active'")
+        if "display_name" not in subj_cols:
+            conn.execute("ALTER TABLE student_subjects ADD COLUMN display_name TEXT")
         conn.commit()
     logger.info("DB initialized at %s", settings.DB_PATH)
 
@@ -557,24 +560,59 @@ def load_bank_into_db_single(q: QuestionFull) -> None:
         conn.commit()
 
 
+def delete_questions_for_subject(
+    subject_id: str,
+    *,
+    concept_ids: set[str] | None = None,
+    chunk_ids: set[str] | None = None,
+) -> int:
+    """Delete questions for a subject, optionally only those tied to removed concepts/chunks."""
+    conn = _get_conn()
+    rows = conn.execute(
+        "SELECT id, body FROM questions WHERE subject_id=?", (subject_id,)
+    ).fetchall()
+    ids_to_delete: list[str] = []
+    delete_all = concept_ids is None and chunk_ids is None
+    for row in rows:
+        if delete_all:
+            ids_to_delete.append(row["id"])
+            continue
+        try:
+            body = json.loads(row["body"])
+        except Exception:
+            continue
+        q_concepts = set(body.get("concept_ids") or [])
+        q_sources = set(body.get("source_chunk_ids") or [])
+        if ((concept_ids and q_concepts & concept_ids)
+                or (chunk_ids and q_sources & chunk_ids)):
+            ids_to_delete.append(row["id"])
+    if ids_to_delete:
+        with _lock:
+            conn.executemany("DELETE FROM questions WHERE id=?", [(qid,) for qid in ids_to_delete])
+            conn.commit()
+    return len(ids_to_delete)
+
+
 # ------------------------------------------------------------------ #
 # Student subjects / personal timetable
 # ------------------------------------------------------------------ #
 
 def upsert_student_subject(student_id: str, subject_id: str, *,
                            exam_date: str | None = None, priority: float = 1.0,
-                           daily_minutes: int = 45) -> None:
+                           daily_minutes: int = 45, display_name: str | None = None) -> None:
     conn = _get_conn()
     with _lock:
         conn.execute(
             """INSERT INTO student_subjects
-               (student_id,subject_id,exam_date,priority,daily_minutes,created_at)
-               VALUES(?,?,?,?,?,?)
+               (student_id,subject_id,exam_date,priority,daily_minutes,display_name,created_at)
+               VALUES(?,?,?,?,?,?,?)
                ON CONFLICT(student_id,subject_id) DO UPDATE SET
                  exam_date=excluded.exam_date,
                  priority=excluded.priority,
-                 daily_minutes=excluded.daily_minutes""",
-            (student_id, subject_id, exam_date, float(priority), int(daily_minutes), _now()),
+                 daily_minutes=excluded.daily_minutes,
+                 display_name=COALESCE(excluded.display_name, student_subjects.display_name)""",
+            (student_id, subject_id, exam_date, float(priority), int(daily_minutes),
+             display_name, _now()),
         )
         conn.commit()
 
@@ -593,6 +631,18 @@ def get_student_subject(student_id: str, subject_id: str) -> Optional[dict]:
         (student_id, subject_id),
     ).fetchone()
     return dict(row) if row else None
+
+
+def set_student_subject_display_name(student_id: str, subject_id: str, name: str) -> Optional[dict]:
+    """Persist a display-name override without changing the internal subject_id slug."""
+    conn = _get_conn()
+    with _lock:
+        conn.execute(
+            "UPDATE student_subjects SET display_name=? WHERE student_id=? AND subject_id=?",
+            (name, student_id, subject_id),
+        )
+        conn.commit()
+    return get_student_subject(student_id, subject_id)
 
 
 def set_student_subject_status(student_id: str, subject_id: str, status: str) -> Optional[dict]:
@@ -617,6 +667,108 @@ def delete_student_subject(student_id: str, subject_id: str) -> None:
             (student_id, subject_id),
         )
         conn.commit()
+
+
+def delete_subject_progress(
+    student_id: str,
+    subject_id: str,
+    concept_ids: set[str] | list[str] | None = None,
+) -> dict[str, int]:
+    """Remove a student's mastery/history rows tied to a permanently deleted subject.
+
+    Caller must only invoke this when resources are also deleted; delete_resources=False
+    intentionally leaves progress history intact for a plain unenroll.
+    """
+    cids = sorted({str(c) for c in (concept_ids or []) if c})
+    prefix = f"{subject_id}__%"
+    counts: dict[str, int] = {}
+    conn = _get_conn()
+    with _lock:
+        in_clause = ""
+        in_params: list[str] = []
+        if cids:
+            in_clause = f" OR concept_id IN ({','.join('?' for _ in cids)})"
+            in_params = list(cids)
+
+        cur = conn.execute(
+            f"DELETE FROM mastery WHERE student_id=? AND (concept_id LIKE ?{in_clause})",
+            [student_id, prefix, *in_params],
+        )
+        counts["mastery"] = cur.rowcount if cur.rowcount is not None else 0
+
+        # Identify Teach Me plans that reference this subject/concept.
+        plan_ids: set[str] = set()
+        for row in conn.execute(
+            "SELECT id, subject_ids, concept_scope FROM teach_plans WHERE student_id=?",
+            (student_id,),
+        ).fetchall():
+            try:
+                subj = json.loads(row["subject_ids"] or "[]")
+            except Exception:
+                subj = []
+            try:
+                scope = json.loads(row["concept_scope"] or "[]")
+            except Exception:
+                scope = []
+            if subject_id in subj or (cids and any(c in cids for c in scope)) or any(
+                str(c).startswith(f"{subject_id}__") for c in scope
+            ):
+                plan_ids.add(row["id"])
+        step_where = f"(s.subject_id=? OR s.concept_id LIKE ?{in_clause.replace('concept_id', 's.concept_id')})"
+        for row in conn.execute(
+            "SELECT DISTINCT s.plan_id FROM teach_plan_steps s "
+            "JOIN teach_plans p ON p.id=s.plan_id "
+            f"WHERE p.student_id=? AND {step_where}",
+            [student_id, subject_id, prefix, *in_params],
+        ).fetchall():
+            plan_ids.add(row["plan_id"])
+
+        counts["teach_plan_steps"] = 0
+        counts["teach_plans"] = 0
+        if plan_ids:
+            pmarks = ",".join("?" for _ in plan_ids)
+            pvals = list(plan_ids)
+            cur = conn.execute(
+                f"DELETE FROM teach_plan_steps WHERE plan_id IN ({pmarks})", pvals,
+            )
+            counts["teach_plan_steps"] += cur.rowcount if cur.rowcount is not None else 0
+            cur = conn.execute(
+                f"DELETE FROM teach_plans WHERE id IN ({pmarks})", pvals,
+            )
+            counts["teach_plans"] = cur.rowcount if cur.rowcount is not None else 0
+        # Remove any remaining stray steps of this student's plans that reference the subject.
+        cur = conn.execute(
+            "DELETE FROM teach_plan_steps WHERE plan_id IN "
+            "(SELECT id FROM teach_plans WHERE student_id=?) AND "
+            f"(subject_id=? OR concept_id LIKE ?{in_clause})",
+            [student_id, subject_id, prefix, *in_params],
+        )
+        counts["teach_plan_steps"] += cur.rowcount if cur.rowcount is not None else 0
+
+        plan_clause = ""
+        plan_params: list[str] = []
+        if plan_ids:
+            plan_clause = f" OR plan_id IN ({','.join('?' for _ in plan_ids)})"
+            plan_params = list(plan_ids)
+        cur = conn.execute(
+            f"DELETE FROM backlog_items WHERE student_id=? AND (subject_id=?{in_clause}{plan_clause})",
+            [student_id, subject_id, *in_params, *plan_params],
+        )
+        counts["backlog_items"] = cur.rowcount if cur.rowcount is not None else 0
+
+        cur = conn.execute(
+            f"DELETE FROM study_activity WHERE student_id=? AND (subject_id=?{in_clause})",
+            [student_id, subject_id, *in_params],
+        )
+        counts["study_activity"] = cur.rowcount if cur.rowcount is not None else 0
+
+        cur = conn.execute(
+            f"DELETE FROM teachback_sessions WHERE student_id=? AND (subject_id=?{in_clause})",
+            [student_id, subject_id, *in_params],
+        )
+        counts["teachback_sessions"] = cur.rowcount if cur.rowcount is not None else 0
+        conn.commit()
+    return counts
 
 
 # ------------------------------------------------------------------ #

@@ -21,6 +21,8 @@ from app.services.lessons import citations_for_concept, first_sentences, get_les
 logger = logging.getLogger(__name__)
 
 _flashcard_cache: dict[str, list[Flashcard]] = {}
+_flashcard_concept_cache: dict[str, Flashcard] = {}
+_flashcard_previous: dict[str, list[str]] = {}
 
 
 class _FlashOut(BaseModel):
@@ -28,10 +30,16 @@ class _FlashOut(BaseModel):
     back: str
 
 
-def make_flashcards(student_id: str, n: int = 10, subject_id: str | None = None) -> list[Flashcard]:
-    """Generate source-grounded revision flashcards for weakest concepts."""
+def make_flashcards(
+    student_id: str,
+    n: int = 10,
+    subject_id: str | None = None,
+    refresh: bool = False,
+) -> list[Flashcard]:
+    """Generate source-grounded revision flashcards, rotating through weak/unreviewed concepts."""
     cache_key = f"{student_id}_{n}_{subject_id or 'all'}"
-    if cache_key in _flashcard_cache:
+    scope_key = f"{student_id}_{subject_id or 'all'}"
+    if not refresh and cache_key in _flashcard_cache:
         return _flashcard_cache[cache_key]
 
     index = get_index()
@@ -43,13 +51,34 @@ def make_flashcards(student_id: str, n: int = 10, subject_id: str | None = None)
 
     all_cids = list(concepts.keys())
     masteries = learner_profile.get_concept_masteries(student_id, all_cids)
+    mastery_rows = db.get_mastery(student_id)
 
-    # Sort concepts by effective mastery ascending
-    weakest_cids = sorted(all_cids, key=lambda cid: masteries.get(cid, settings.BKT_P_INIT))[:n]
+    def attempts_for(cid: str) -> int:
+        return int((mastery_rows.get(cid) or {}).get("n_attempts") or 0)
+
+    # Weakest first, preferring unreviewed concepts at equal mastery.
+    ranked = sorted(
+        all_cids,
+        key=lambda cid: (
+            masteries.get(cid, settings.BKT_P_INIT),
+            1 if attempts_for(cid) > 0 else 0,
+            cid,
+        ),
+    )
+    if refresh:
+        previous = set(_flashcard_previous.get(scope_key, []))
+        fresh = [cid for cid in ranked if cid not in previous]
+        reused = [cid for cid in ranked if cid in previous]
+        if len(fresh) >= n:
+            selected_cids = fresh[:n]
+        else:
+            selected_cids = (fresh + reused)[:n]
+    else:
+        selected_cids = ranked[:n]
 
     flashcards: list[Flashcard] = []
 
-    for cid in weakest_cids:
+    for cid in selected_cids:
         cdata = concepts[cid]
         cname = cdata["name"]
         lesson = get_lesson(cid) or {}
@@ -62,6 +91,13 @@ def make_flashcards(student_id: str, n: int = 10, subject_id: str | None = None)
         chunk = hits[0].chunk
         cite = cites[0]
 
+        concept_cache_key = f"{cid}:{chunk.id}"
+        cached_card = _flashcard_concept_cache.get(concept_cache_key)
+        if cached_card is not None:
+            flashcards.append(cached_card.model_copy(update={"citation": cite}))
+            continue
+
+        card: Flashcard | None = None
         if llm_available("gen") and lesson.get("summary"):
             prompt = (
                 f'Create a high-yield study flashcard for the concept "{cname}" based strictly on this source:\n'
@@ -70,16 +106,21 @@ def make_flashcards(student_id: str, n: int = 10, subject_id: str | None = None)
             )
             try:
                 res: _FlashOut = chat_json(prompt, _FlashOut, role="gen", temperature=0.2)
-                flashcards.append(Flashcard(front=res.front, back=res.back, concept_id=cid, citation=cite))
-                continue
+                card = Flashcard(front=res.front, back=res.back, concept_id=cid, citation=cite)
             except Exception as exc:
                 logger.warning("Flashcard generation failed for %s: %s", cid, exc)
 
-        # Offline/demo fallback: use the authored lesson summary and top source snippet.
-        front = f"Explain: {cname}. What is the key idea?"
-        back = lesson.get("summary") or first_sentences(chunk.text, max_sentences=2)
-        flashcards.append(Flashcard(front=front, back=back, concept_id=cid, citation=cite))
+        if card is None:
+            # Offline/demo fallback: use the authored lesson summary and top source snippet.
+            front = f"Explain: {cname}. What is the key idea?"
+            back = lesson.get("summary") or first_sentences(chunk.text, max_sentences=2)
+            card = Flashcard(front=front, back=back, concept_id=cid, citation=cite)
 
+        _flashcard_concept_cache[concept_cache_key] = card
+        flashcards.append(card)
+
+    if flashcards:
+        _flashcard_previous[scope_key] = [card.concept_id for card in flashcards]
     _flashcard_cache[cache_key] = flashcards
     return flashcards
 

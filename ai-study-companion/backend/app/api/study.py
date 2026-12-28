@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Body, HTTPException, Query
 
 from app import db
 from app.config import settings
@@ -11,7 +11,13 @@ from app.learner import profile as learner_profile
 from app.retrieval.index import get_index
 from app.services import teach_back as teach_back_service
 from app.services import teach_me as teach_me_service
-from app.services.catalog import catalog_map, subject_display, subject_summaries
+from app.services.catalog import (
+    catalog_map,
+    student_subject_names,
+    subject_display,
+    subject_display_for_student,
+    subject_summaries,
+)
 from app.services.lessons import citations_for_concept, get_lesson
 from app.services.planner import build_study_plan
 from app.services.progress import compute_streak
@@ -45,6 +51,7 @@ def _require_student(student_id: str) -> dict:
 def _enrich_backlog(student_id: str) -> list[BacklogItemOut]:
     index = get_index()
     cat = catalog_map()
+    names = student_subject_names(student_id)
     out: list[BacklogItemOut] = []
     for item in db.get_backlog(student_id):
         sid = item.get("subject_id")
@@ -55,7 +62,7 @@ def _enrich_backlog(student_id: str) -> list[BacklogItemOut]:
             id=int(item["id"]),
             student_id=item["student_id"],
             subject_id=sid,
-            subject_name=meta.get("name", sid or ""),
+            subject_name=names.get(sid or "") or meta.get("name", sid or ""),
             color=meta.get("color", "#315c4c"),
             concept_id=cid,
             concept_name=concept.get("name", ""),
@@ -116,24 +123,49 @@ async def add_or_update_subject(student_id: str, body: SubjectSettingIn) -> list
     db.upsert_student_subject(
         student_id, subject_id, exam_date=exam.isoformat(),
         priority=body.priority, daily_minutes=body.daily_minutes,
+        display_name=name if name and current is None else None,
     )
     return subject_summaries(student_id)
 
 
 @router.patch("/students/{student_id}/subjects/{subject_id}")
 async def set_subject_status(student_id: str, subject_id: str, body: SubjectStatusIn) -> list[dict]:
-    """Mark a subject completed (hidden from Today/Plan) or active again; progress is kept."""
+    """Update enrollment status and/or display name without changing the internal subject_id."""
     _require_student(student_id)
+    subject_id = normalize_subject_id(subject_id) or subject_id
     current = db.get_student_subject(student_id, subject_id)
     if current is None:
         raise HTTPException(status_code=404, detail=f"Subject {subject_id} is not enrolled.")
-    db.set_student_subject_status(student_id, subject_id, body.status)
+    if body.status is None and body.name is None:
+        raise HTTPException(status_code=400, detail="Provide a status or a subject name.")
+    if body.status is not None:
+        db.set_student_subject_status(student_id, subject_id, body.status)
+    if body.name is not None:
+        db.set_student_subject_display_name(student_id, subject_id, body.name)
     return subject_summaries(student_id)
 
 
 @router.delete("/students/{student_id}/subjects/{subject_id}")
-async def remove_subject(student_id: str, subject_id: str) -> list[dict]:
+async def remove_subject(
+    student_id: str,
+    subject_id: str,
+    delete_resources: bool = Query(default=False),
+    body: dict | None = Body(default=None),
+) -> list[dict]:
     _require_student(student_id)
+    subject_id = normalize_subject_id(subject_id) or subject_id
+    delete_notes = bool(delete_resources or (body or {}).get("delete_resources"))
+    concept_ids: set[str] = set()
+    if delete_notes:
+        try:
+            concept_ids = set(get_index().get_concepts(subject_id).keys())
+        except Exception:
+            concept_ids = set()
+        from app.api.ingest import delete_subject_resources
+        delete_subject_resources(subject_id)
+        # Removing the subject's resources permanently also clears this student's
+        # mastery and history for the deleted subject/concepts.
+        db.delete_subject_progress(student_id, subject_id, concept_ids)
     db.delete_student_subject(student_id, subject_id)
     return subject_summaries(student_id)
 
@@ -161,33 +193,48 @@ async def get_dashboard(student_id: str) -> dict:
     active = [s for s in summaries if s["enrolled"] and s.get("status", "active") == "active"]
     active.sort(key=lambda s: (-s["priority"], s["days_to_exam"] if s["days_to_exam"] is not None else 99))
 
+    subject_names = student_subject_names(student_id)
     all_concepts: dict[str, dict] = {}
     for s in active:
         all_concepts.update(index.get_concepts(s["subject_id"]))
     cids = list(all_concepts.keys())
     masteries = learner_profile.get_concept_masteries(student_id, cids) if cids else {}
-    overall = round(sum(masteries.values()) / len(masteries), 3) if masteries else 0.0
+    mastery_rows = db.get_mastery(student_id)
+
+    def attempts_for(cid: str) -> int:
+        return int((mastery_rows.get(cid) or {}).get("n_attempts") or 0)
+
+    attempted_masteries = [m for cid, m in masteries.items() if attempts_for(cid) > 0]
+    overall = round(sum(attempted_masteries) / len(attempted_masteries), 3) if attempted_masteries else 0.0
 
     weak: list[dict] = []
     for cid, cdata in all_concepts.items():
+        n_attempts = attempts_for(cid)
+        # Untouched BKT-prior concepts are "up next", never "weak topics".
+        if n_attempts <= 0:
+            continue
         sid = cdata.get("subject_id")
         meta = cat.get(sid) or subject_display(sid)
         m = masteries.get(cid, 0.3)
-        weak_prereqs = learner_profile.weak_prerequisites(
+        prereq_ids = learner_profile.weak_prerequisites(
             student_id, cid, index.get_concepts(sid), index.get_graph(sid), threshold=0.45
         ) if sid else []
+        # Never label an untouched prerequisite as "Revisit X first".
+        weak_prereqs = [pid for pid in prereq_ids if attempts_for(pid) > 0]
         weak.append({
             "concept_id": cid,
             "name": cdata.get("name", cid),
             "subject_id": sid,
-            "subject_name": meta.get("name", sid),
+            "subject_name": subject_names.get(sid or "") or meta.get("name", sid),
             "color": meta.get("color", "#315c4c"),
             "mastery": round(m, 3),
+            "n_attempts": n_attempts,
             "weak_prerequisites": [
                 {
                     "concept_id": pid,
                     "name": index.concepts.get(pid, {}).get("name", pid),
                     "mastery": masteries.get(pid, 0.3),
+                    "n_attempts": attempts_for(pid),
                 }
                 for pid in weak_prereqs
             ],
@@ -272,7 +319,11 @@ async def get_dashboard(student_id: str) -> dict:
                      "exam_date": e["exam_date"], "days_to_exam": e["days_to_exam"]}
 
     return {
-        "student": {"student_id": student["id"], "name": student["name"]},
+        "student": {
+            "student_id": student["id"],
+            "name": student["name"],
+            "daily_minutes": int(student.get("daily_minutes") or 60),
+        },
         "overall_mastery": overall,
         "streak": compute_streak(student_id),
         "backlog_count": db.count_backlog(student_id),
@@ -324,14 +375,15 @@ async def resolve_backlog(student_id: str, item_id: int) -> BacklogItemOut:
         db.resolve_backlog_item(item_id)
         db.add_activity(student_id, "review", subject_id=item.get("subject_id"),
                         concept_id=item.get("concept_id"), minutes=6, ref_id=f"backlog_{item_id}")
-    all_items = _enrich_backlog(student_id)
     # Return the resolved item even though it is no longer in the open list.
     item = db.get_backlog_item(item_id)
-    meta = catalog_map().get(item.get("subject_id")) or subject_display(item.get("subject_id"))
+    sid = item.get("subject_id")
+    meta = catalog_map().get(sid) or subject_display(sid)
     cdata = get_index().concepts.get(item.get("concept_id") or "", {})
     return BacklogItemOut(
-        id=int(item["id"]), student_id=item["student_id"], subject_id=item.get("subject_id"),
-        subject_name=meta.get("name", ""), color=meta.get("color", "#315c4c"),
+        id=int(item["id"]), student_id=item["student_id"], subject_id=sid,
+        subject_name=student_subject_names(student_id).get(sid or "") or meta.get("name", ""),
+        color=meta.get("color", "#315c4c"),
         concept_id=item.get("concept_id"), concept_name=cdata.get("name", ""),
         activity_type=item["activity_type"], title=item.get("title") or "",
         reason=item.get("reason"), priority=float(item.get("priority", 1.0)),
@@ -404,26 +456,45 @@ async def skip_teach_step(plan_id: str, step_id: int, student_id: str) -> TeachM
 
 
 @router.get("/lesson/{student_id}/{concept_id}")
-async def get_lesson_payload(student_id: str, concept_id: str) -> dict:
+async def get_lesson_payload(
+    student_id: str,
+    concept_id: str,
+    detailed: bool = Query(default=False),
+) -> dict:
     _require_student(student_id)
     index = get_index()
     cdata = index.concepts.get(concept_id)
     if not cdata:
         raise HTTPException(status_code=404, detail="Concept not found.")
-    lesson = teach_back_service._lesson_or_default(concept_id, cdata["name"])
+    sid = cdata.get("subject_id")
+    base_lesson = teach_back_service.lesson_or_default(concept_id, cdata["name"])
+    lesson = None
+    if detailed:
+        from starlette.concurrency import run_in_threadpool
+        from app.services.detailed_lessons import generate_detailed_lesson
+        try:
+            # Uncached lessons call the LLM; run off the event loop so other
+            # requests are not blocked while a lesson is being generated.
+            lesson = await run_in_threadpool(
+                generate_detailed_lesson,
+                concept_id, cdata["name"], sid, index, base_lesson,
+            )
+        except Exception:
+            lesson = None
+    if not lesson:
+        lesson = base_lesson
     cites = citations_for_concept(index, concept_id, n_max=2)
     source_excerpt = ""
     if cites:
         chunk = index.get_chunk(cites[0].chunk_id)
         source_excerpt = chunk.text[:700] if chunk else cites[0].snippet
     mastery = learner_profile.get_concept_masteries(student_id, [concept_id]).get(concept_id, 0.3)
-    sid = cdata.get("subject_id")
     return {
         "concept_id": concept_id,
         "name": cdata["name"],
         "topic": cdata.get("topic"),
         "subject_id": sid,
-        "subject": subject_display(sid),
+        "subject": subject_display_for_student(sid, student_id),
         "mastery": mastery,
         "lesson": lesson,
         "citations": [c.model_dump() for c in cites],

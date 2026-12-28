@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { ChevronLeft, ChevronRight, Layers, RotateCcw } from 'lucide-react'
 import { api } from '../api'
 import type { Citation, Flashcard, SubjectSummary } from '../types'
+import { FLASHCARD_DECK_OPTIONS, usePreferences, type FlashcardDeckPreference } from '../lib/preferences'
 import { SourceButton } from './Bits'
 import { MathText } from './MathText'
 
@@ -17,7 +18,9 @@ export function Flashcards({ studentId, subjects, onOpenSource, onOpenSubjects }
     () => subjects.filter((s) => s.enrolled && (s.status ?? 'active') === 'active'),
     [subjects],
   )
+  const [prefs] = usePreferences()
   const [subjectId, setSubjectId] = useState(() => active[0]?.subject_id || '')
+  const [deckSize, setDeckSize] = useState<FlashcardDeckPreference>(() => prefs.flashcardDeck)
   const [cards, setCards] = useState<Flashcard[]>([])
   const [index, setIndex] = useState(0)
   const [revealed, setRevealed] = useState(false)
@@ -25,17 +28,27 @@ export function Flashcards({ studentId, subjects, onOpenSource, onOpenSubjects }
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
+    setDeckSize(prefs.flashcardDeck)
+  }, [prefs.flashcardDeck])
+
+  useEffect(() => {
     if (!active.some((s) => s.subject_id === subjectId)) {
       setSubjectId(active[0]?.subject_id || '')
     }
   }, [active, subjectId])
 
-  const load = useCallback(async (sid: string) => {
+  const selectedSubject = active.find((s) => s.subject_id === subjectId) || null
+  const conceptCount = selectedSubject?.n_concepts ?? 0
+  const requestCount = deckSize === 'all'
+    ? Math.max(1, conceptCount)
+    : Math.min(deckSize, Math.max(1, conceptCount || deckSize))
+
+  const load = useCallback(async (sid: string, refresh = false) => {
     if (!sid) { setCards([]); return }
     setLoading(true)
     setError(null)
     try {
-      const res = await api.getFlashcards(sid, 8, studentId)
+      const res = await api.getFlashcards(sid, requestCount, studentId, refresh)
       setCards(res)
       setIndex(0)
       setRevealed(false)
@@ -45,7 +58,7 @@ export function Flashcards({ studentId, subjects, onOpenSource, onOpenSubjects }
     } finally {
       setLoading(false)
     }
-  }, [studentId])
+  }, [studentId, requestCount])
 
   useEffect(() => {
     void load(subjectId)
@@ -67,20 +80,42 @@ export function Flashcards({ studentId, subjects, onOpenSource, onOpenSubjects }
   return (
     <div className="flash-panel">
       <div className="flash-toolbar">
-        <div className="chip-row" role="group" aria-label="Flashcard subject">
-          {active.map((s) => (
-            <button
-              key={s.subject_id}
-              type="button"
-              className={`scope-chip ${subjectId === s.subject_id ? 'is-active' : ''}`}
-              onClick={() => setSubjectId(s.subject_id)}
-            >
-              <span className="subject-dot" style={{ background: s.color }} /> {s.name}
-            </button>
-          ))}
+        <div className="flash-toolbar-main">
+          <div className="chip-row" role="group" aria-label="Flashcard subject">
+            {active.map((s) => (
+              <button
+                key={s.subject_id}
+                type="button"
+                className={`scope-chip ${subjectId === s.subject_id ? 'is-active' : ''}`}
+                onClick={() => setSubjectId(s.subject_id)}
+              >
+                <span className="subject-dot" style={{ background: s.color }} /> {s.name}
+              </button>
+            ))}
+          </div>
+          <div className="flash-deck-size" role="group" aria-label="Flashcard deck size">
+            <span className="muted small">Deck size</span>
+            {FLASHCARD_DECK_OPTIONS.map((option) => (
+              <button
+                key={String(option)}
+                type="button"
+                className={`count-chip ${deckSize === option ? 'is-active' : ''}`}
+                onClick={() => setDeckSize(option)}
+                aria-pressed={deckSize === option}
+              >
+                {option === 'all' ? `All${conceptCount > 0 ? ` (${conceptCount})` : ''}` : option}
+              </button>
+            ))}
+          </div>
         </div>
-        <button type="button" className="text-button" onClick={() => void load(subjectId)} disabled={loading}>
-          <RotateCcw size={14} /> Reload cards
+        <button
+          type="button"
+          className="text-button"
+          onClick={() => void load(subjectId, true)}
+          disabled={loading || !subjectId}
+          title="Deal a fresh set of cards"
+        >
+          <RotateCcw size={14} className={loading ? 'spin' : ''} /> {loading ? 'Dealing…' : 'Reload cards'}
         </button>
       </div>
 
@@ -142,15 +177,6 @@ export function Flashcards({ studentId, subjects, onOpenSource, onOpenSubjects }
                 Next <ChevronRight size={15} />
               </button>
             </div>
-            {revealed && index < cards.length - 1 && (
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => { setIndex((i) => Math.min(cards.length - 1, i + 1)); setRevealed(false) }}
-              >
-                Next card <ChevronRight size={15} />
-              </button>
-            )}
           </div>
         </>
       )}

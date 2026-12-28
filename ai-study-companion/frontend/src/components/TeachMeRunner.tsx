@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowRight, BookOpen, Check, CheckCircle2, Circle, GraduationCap,
-  ListChecks, Play, RotateCcw, SkipForward, Sparkles, XCircle,
+  ListChecks, Play, RotateCcw, Search, SkipForward, Sparkles, X, XCircle,
 } from 'lucide-react'
 import { api } from '../api'
 import type { Citation, GraphData, SubjectSummary, TeachMePlan, TeachMeStep } from '../types'
@@ -101,17 +101,17 @@ export function TeachMeRunner({
     [subjects],
   )
   const [graphs, setGraphs] = useState<Record<string, GraphData>>({})
-  const [setupSubjects, setSetupSubjects] = useState<Set<string>>(new Set())
+  const [subjectFilter, setSubjectFilter] = useState<string>('all')
+  const [search, setSearch] = useState('')
   const [selectedConcepts, setSelectedConcepts] = useState<Set<string>>(new Set())
-  const [, setConceptsTouched] = useState(false)
   const [plan, setPlan] = useState<TeachMePlan | null>(null)
   const [building, setBuilding] = useState(false)
   const [busy, setBusy] = useState(false)
   const [showPath, setShowPath] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const initializedRef = useRef(false)
+  const handledSubjectIntent = useRef<number | null>(null)
 
-  // Load graph concepts with mastery for the picker.
+  // Load graph concepts with mastery for the picker. Nothing is selected by default.
   useEffect(() => {
     let alive = true
     Promise.all(enrolled.map(async (s) => {
@@ -121,22 +121,9 @@ export function TeachMeRunner({
       const next: Record<string, GraphData> = {}
       rows.forEach((r) => { if (r) next[r.sid] = r.graph })
       setGraphs(next)
-      if (!initializedRef.current) {
-        initializedRef.current = true
-        const initialSubjects = intent?.subjectId && enrolled.some((s) => s.subject_id === intent.subjectId)
-          ? [intent.subjectId]
-          : enrolled.map((s) => s.subject_id)
-        setSetupSubjects(new Set(initialSubjects))
-        if (!intent?.conceptId) {
-          const c = new Set<string>()
-          initialSubjects.forEach((sid) => (next[sid]?.nodes || []).forEach((n) => c.add(n.id)))
-          setSelectedConcepts(c)
-          setConceptsTouched(false)
-        }
-      }
     }).catch(() => { /* setup still shows a helpful empty state */ })
     return () => { alive = false }
-  }, [enrolled.map((s) => s.subject_id).join('|')])
+  }, [enrolled.map((s) => `${s.subject_id}:${s.n_concepts}:${s.n_chunks}`).join('|'), studentId])
 
   const conceptMeta: ConceptMeta[] = useMemo(() => {
     const out: ConceptMeta[] = []
@@ -148,31 +135,28 @@ export function TeachMeRunner({
     return out
   }, [graphs, enrolled])
 
-  // Recompute concepts when a subject chip is toggled.
-  const toggleSubject = (sid: string) => {
-    const adding = !setupSubjects.has(sid)
-    const nextSubjects = new Set(setupSubjects)
-    if (adding) nextSubjects.add(sid); else nextSubjects.delete(sid)
-    setSetupSubjects(nextSubjects)
-    const nextConcepts = new Set(selectedConcepts)
-    ;(graphs[sid]?.nodes || []).forEach((n) => { if (adding) nextConcepts.add(n.id); else nextConcepts.delete(n.id) })
-    setSelectedConcepts(nextConcepts)
-    setConceptsTouched(true)
-  }
+  const visibleConcepts = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return conceptMeta.filter((c) => {
+      if (subjectFilter !== 'all' && c.subject_id !== subjectFilter) return false
+      if (q && !c.name.toLowerCase().includes(q)) return false
+      return true
+    })
+  }, [conceptMeta, subjectFilter, search])
 
   const toggleConcept = (cid: string) => {
     const next = new Set(selectedConcepts)
     if (next.has(cid)) next.delete(cid); else next.add(cid)
     setSelectedConcepts(next)
-    setConceptsTouched(true)
   }
 
-  const selectAllInSubjects = () => {
-    const next = new Set<string>()
-    setupSubjects.forEach((sid) => (graphs[sid]?.nodes || []).forEach((n) => next.add(n.id)))
+  const selectAllVisible = () => {
+    const next = new Set(selectedConcepts)
+    visibleConcepts.forEach((c) => next.add(c.id))
     setSelectedConcepts(next)
-    setConceptsTouched(true)
   }
+
+  const clearSelected = () => setSelectedConcepts(new Set())
 
   const createPlan = async (subjectIds: string[], conceptIds: string[]) => {
     setBuilding(true)
@@ -205,27 +189,27 @@ export function TeachMeRunner({
     return () => { alive = false }
   }, [intent?.nonce])
 
-  // Subject-only intent: return to setup with that subject pre-selected.
+  // Subject-only intent from Today: focus that subject once its concepts are loaded.
   useEffect(() => {
     if (!intent || intent.conceptId || !intent.subjectId) return
+    const nodes = graphs[intent.subjectId]?.nodes
+    if (!nodes) return
+    if (handledSubjectIntent.current === intent.nonce) return
+    handledSubjectIntent.current = intent.nonce
     setPlan(null)
-    setSetupSubjects(new Set([intent.subjectId]))
-    const next = new Set<string>()
-    ;(graphs[intent.subjectId]?.nodes || []).forEach((n) => next.add(n.id))
-    if (next.size > 0) {
-      setSelectedConcepts(next)
-      setConceptsTouched(false)
-    }
-  }, [intent?.nonce])
+    setSubjectFilter(intent.subjectId)
+    setSearch('')
+    setSelectedConcepts(new Set(nodes.map((n) => n.id)))
+  }, [intent?.nonce, intent?.conceptId, intent?.subjectId, graphs])
 
   const buildFromSetup = () => {
-    const subjectIds = Array.from(setupSubjects)
-    if (subjectIds.length === 0) { notify('Choose at least one subject.'); return }
-    const chosen = Array.from(selectedConcepts).filter((cid) => conceptMeta.some((c) => c.id === cid && subjectIds.includes(c.subject_id)))
+    const chosen = Array.from(selectedConcepts).filter((cid) => conceptMeta.some((c) => c.id === cid))
     if (chosen.length === 0) { notify('Choose at least one concept.'); return }
-    const allCount = conceptMeta.filter((c) => subjectIds.includes(c.subject_id)).length
-    const conceptIds = chosen.length === allCount ? [] : chosen // [] = all concepts in the chosen subjects
-    void createPlan(subjectIds, conceptIds)
+    const chosenSet = new Set(chosen)
+    const subjectIds = Array.from(new Set(
+      conceptMeta.filter((c) => chosenSet.has(c.id)).map((c) => c.subject_id),
+    ))
+    void createPlan(subjectIds, chosen)
   }
 
   const completeCurrentStep = async () => {
@@ -261,13 +245,31 @@ export function TeachMeRunner({
     setPlan(null)
     setShowPath(false)
     setError(null)
-    setConceptsTouched(false)
-    const initial = enrolled.map((s) => s.subject_id)
-    setSetupSubjects(new Set(initial))
-    const c = new Set<string>()
-    initial.forEach((sid) => (graphs[sid]?.nodes || []).forEach((n) => c.add(n.id)))
-    setSelectedConcepts(c)
+    setSubjectFilter('all')
+    setSearch('')
+    setSelectedConcepts(new Set())
   }
+
+  // Drop stale selection/plan state when subjects or concepts are deleted or completed.
+  useEffect(() => {
+    const validIds = new Set(conceptMeta.map((c) => c.id))
+    setSelectedConcepts((prev) => {
+      if (prev.size === 0) return prev
+      const next = new Set<string>()
+      let changed = false
+      prev.forEach((id) => {
+        if (validIds.has(id)) next.add(id)
+        else changed = true
+      })
+      return changed ? next : prev
+    })
+    if (!plan) return
+    const subjectGone = plan.subject_ids.some((sid) => !enrolled.some((s) => s.subject_id === sid))
+    const step = plan.current_step
+    const graphLoaded = step ? Object.prototype.hasOwnProperty.call(graphs, step.subject_id) : false
+    const conceptGone = !!(step && graphLoaded && !(graphs[step.subject_id]?.nodes || []).some((n) => n.id === step.concept_id))
+    if (subjectGone || conceptGone) startOver()
+  }, [conceptMeta, enrolled, graphs, plan])
 
   const current: TeachMeStep | null = plan?.current_step || null
   const stepIndex = plan && current ? plan.steps.findIndex((s) => s.id === current.id) + 1 : 0
@@ -300,7 +302,6 @@ export function TeachMeRunner({
   }
 
   if (!plan) {
-    const visibleConcepts = conceptMeta.filter((c) => setupSubjects.has(c.subject_id))
     return (
       <div className="teach-setup">
         <div className="teach-setup-intro">
@@ -317,68 +318,126 @@ export function TeachMeRunner({
         <div className="setup-block">
           <div className="setup-block-head">
             <div>
-              <span className="kicker">Subjects</span>
-              <h4>Choose subjects</h4>
-            </div>
-            <span className="muted small">Pick one subject for exam prep, or mix a few.</span>
-          </div>
-          <div className="subject-pick-grid">
-            {enrolled.map((s) => {
-              const active = setupSubjects.has(s.subject_id)
-              return (
-                <button
-                  key={s.subject_id}
-                  type="button"
-                  className={`subject-pick ${active ? 'is-active' : ''}`}
-                  style={{ ['--subject-color' as string]: s.color }}
-                  onClick={() => toggleSubject(s.subject_id)}
-                  aria-pressed={active}
-                >
-                  <span className="subject-pick-check">{active ? <Check size={15} /> : null}</span>
-                  <span className="subject-dot" />
-                  <div>
-                    <strong>{s.name}</strong>
-                    <span>{s.n_concepts} concepts</span>
-                  </div>
-                </button>
-              )
-            })}
-            {enrolled.length === 0 && <p className="muted">No active subjects yet. Add or reactivate a subject from Subjects &amp; Resources on Today.</p>}
-          </div>
-        </div>
-
-        <div className="setup-block">
-          <div className="setup-block-head">
-            <div>
               <span className="kicker">Concepts</span>
-              <h4>All of them, or just the ones you choose</h4>
+              <h4>Choose concepts to study</h4>
             </div>
-            <button type="button" className="text-button" onClick={selectAllInSubjects} disabled={setupSubjects.size === 0}>
-              Select all in chosen subjects
-            </button>
+            <span className="muted small">{selectedConcepts.size} selected</span>
           </div>
-          {visibleConcepts.length === 0 ? (
-            <p className="muted">Choose a subject above to see its concepts.</p>
+
+          {enrolled.length === 0 ? (
+            <p className="muted">No active subjects yet. Add or reactivate a subject from Subjects &amp; Resources on Today.</p>
           ) : (
-            <div className="concept-pick-grid">
-              {visibleConcepts.map((c) => {
-                const checked = selectedConcepts.has(c.id)
-                const s = enrolled.find((x) => x.subject_id === c.subject_id)
-                return (
-                  <button
-                    key={c.id}
-                    type="button"
-                    className={`concept-pick ${checked ? 'is-checked' : ''}`}
-                    onClick={() => toggleConcept(c.id)}
-                    aria-pressed={checked}
+            <>
+              <div className="picker-controls">
+                <label className="field compact-field picker-subject-field">
+                  <span>Subject</span>
+                  <select
+                    value={subjectFilter}
+                    onChange={(e) => setSubjectFilter(e.target.value)}
                   >
-                    <span className="concept-check">{checked ? <Check size={13} /> : null}</span>
-                    <span className="subject-dot" style={{ background: s?.color }} />
-                    <span className="concept-pick-name">{c.name}</span>
+                    <option value="all">All subjects</option>
+                    {enrolled.map((s) => (
+                      <option key={s.subject_id} value={s.subject_id}>{s.name}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="field compact-field picker-search-field">
+                  <span>Search concepts</span>
+                  <div className="search-input-wrap">
+                    <Search size={15} />
+                    <input
+                      value={search}
+                      onChange={(e) => setSearch(e.target.value)}
+                      placeholder="Search by name"
+                      type="search"
+                    />
+                  </div>
+                </label>
+                <div className="picker-actions">
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={selectAllVisible}
+                    disabled={visibleConcepts.length === 0}
+                  >
+                    Select all visible
                   </button>
-                )
-              })}
-            </div>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={clearSelected}
+                    disabled={selectedConcepts.size === 0}
+                  >
+                    Clear
+                  </button>
+                </div>
+              </div>
+
+              {selectedConcepts.size > 0 && (
+                <div className="selected-concepts">
+                  <div className="selected-concepts-head">
+                    <span>Selected concepts ({selectedConcepts.size})</span>
+                  </div>
+                  <div className="selected-chips">
+                    {Array.from(selectedConcepts).map((cid) => {
+                      const c = conceptMeta.find((item) => item.id === cid)
+                      if (!c) return null
+                      return (
+                        <span key={cid} className="selected-chip">
+                          <span>{c.name}</span>
+                          <button
+                            type="button"
+                            onClick={() => toggleConcept(cid)}
+                            aria-label={`Remove ${c.name}`}
+                          >
+                            <X size={12} />
+                          </button>
+                        </span>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="concept-picker-head">
+                <span className="muted small">
+                  Showing {visibleConcepts.length} of {conceptMeta.length} concepts
+                </span>
+              </div>
+              {visibleConcepts.length === 0 ? (
+                <p className="muted">
+                  {conceptMeta.length === 0
+                    ? 'Loading concepts, or this subject has no concepts yet.'
+                    : 'No concepts match your search.'}
+                </p>
+              ) : (
+                <div className="concept-pick-grid concept-picker-scroll">
+                  {visibleConcepts.map((c) => {
+                    const checked = selectedConcepts.has(c.id)
+                    const s = enrolled.find((x) => x.subject_id === c.subject_id)
+                    const masteryPct = Math.round(c.mastery * 100)
+                    const masteryLabel = c.mastery >= 0.75 ? 'Strong' : c.mastery >= 0.45 ? 'Developing' : 'Needs work'
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        className={`concept-pick ${checked ? 'is-checked' : ''}`}
+                        onClick={() => toggleConcept(c.id)}
+                        aria-pressed={checked}
+                        title={`${masteryLabel} · ${masteryPct}% mastery`}
+                      >
+                        <span className="concept-check">{checked ? <Check size={13} /> : null}</span>
+                        <span className="subject-dot" style={{ background: s?.color }} />
+                        <span className="concept-pick-name">{c.name}</span>
+                        <span className={`concept-pick-mastery is-${masteryLabel === 'Strong' ? 'strong' : masteryLabel === 'Developing' ? 'developing' : 'weak'}`}>
+                          {masteryPct}%
+                        </span>
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+            </>
           )}
         </div>
 
@@ -387,8 +446,12 @@ export function TeachMeRunner({
           <p className="muted small">
             <ListChecks size={14} /> Later concepts continue in a new session once this one ends.
           </p>
-          <button className="btn btn-primary btn-lg" onClick={buildFromSetup} disabled={building || !!intent?.conceptId || enrolled.length === 0}>
-            <Play size={17} fill="currentColor" /> {building ? 'Building…' : 'Build session'}
+          <button
+            className="btn btn-primary btn-lg"
+            onClick={buildFromSetup}
+            disabled={building || !!intent?.conceptId || enrolled.length === 0 || selectedConcepts.size === 0}
+          >
+            <Play size={17} fill="currentColor" /> {building ? 'Building…' : selectedConcepts.size > 0 ? `Build session (${selectedConcepts.size})` : 'Build session'}
           </button>
         </div>
       </div>
@@ -410,9 +473,11 @@ export function TeachMeRunner({
           <button type="button" className="btn btn-quiet btn-sm" onClick={() => setShowPath((v) => !v)}>
             <ListChecks size={15} /> {showPath ? 'Hide steps' : 'View steps'}
           </button>
-          <button type="button" className="btn btn-quiet btn-sm" onClick={startOver}>
-            <RotateCcw size={14} /> New session
-          </button>
+          {current && (
+            <button type="button" className="btn btn-quiet btn-sm" onClick={startOver}>
+              <RotateCcw size={14} /> New session
+            </button>
+          )}
         </div>
       </header>
 

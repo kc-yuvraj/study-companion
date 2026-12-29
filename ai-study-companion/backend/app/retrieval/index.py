@@ -28,6 +28,7 @@ from app.config import settings
 from app.ingestion.common import load_chunks
 from app.llm import embed_texts
 from app.schemas import Chunk
+from app.services.text_norm import normalize_for_match
 from app.subjects import normalize_subject_id
 
 logger = logging.getLogger(__name__)
@@ -36,8 +37,8 @@ COLLECTION_NAME = "course"
 
 
 def _tokenize(text: str) -> list[str]:
-    """Tokenize text for BM25 search."""
-    return re.findall(r"\w+", text.lower())
+    """Tokenize cleaned text for BM25 search."""
+    return re.findall(r"\w+", normalize_for_match(text))
 
 
 def build_index(chunks: list[Chunk]) -> None:

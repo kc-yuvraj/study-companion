@@ -12,6 +12,7 @@ import { BacklogDrawer } from './components/BacklogDrawer'
 import { SubjectsModal } from './components/SubjectsModal'
 import { ProfilePanel } from './components/ProfilePanel'
 import { SettingsModal } from './components/SettingsModal'
+import { stopSpeaking } from './utils/speech'
 
 const NAV_ITEMS: { id: ViewName; label: string; icon: React.ReactNode }[] = [
   { id: 'today', label: 'Today', icon: <LayoutDashboard size={18} /> },
@@ -81,6 +82,11 @@ export default function App() {
     setView(next)
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }, [])
+
+  // Navigating to another view always stops any read-aloud audio.
+  useEffect(() => {
+    stopSpeaking()
+  }, [view])
 
   const openTeach = useCallback((conceptId?: string, subjectId?: string) => {
     setTutorIntent({ mode: 'teach', conceptId, subjectId, nonce: Date.now() })

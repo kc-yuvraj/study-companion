@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from typing import Any, Optional
 
@@ -23,6 +24,7 @@ from app.schemas import (
     ConceptRef,
     QuestionPublic,
 )
+from app.services.text_match import lexical_coverage
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +105,64 @@ def _extractive_answer(question: str, hits: list[Hit]) -> str:
     return prefix + " ".join(selected)
 
 
+def _sigmoid(value: float) -> float:
+    try:
+        return 1.0 / (1.0 + math.exp(-max(-60.0, min(60.0, float(value)))))
+    except Exception:
+        return 0.0
+
+
+def _relevance_gate(
+    question: str, hits: list[Hit], alt_question: Optional[str] = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Decide whether retrieved hits are relevant enough to answer from.
+
+    A raw CrossEncoder logit threshold alone is brittle: long reading passages often get a
+    modest or negative logit even when the answer sentence is clearly present. We combine
+    the reranker with lexical coverage of the question's content terms (with mojibake
+    repair, stemming, and common synonyms/formula canonicalization).
+    """
+    if not hits:
+        return False, {"gate_reason": "no_hits", "lexical_coverage": 0.0, "lexical_matches": 0}
+    top = hits[0]
+    coverage = 0.0
+    matches = 0
+    questions = [q for q in (question, alt_question) if q]
+    for hit in hits[:3]:
+        for q in questions:
+            cov, matched = lexical_coverage(q, hit.chunk.text)
+            if (matched, cov) > (matches, coverage):
+                coverage, matches = cov, matched
+    raw = top.rerank_score if top.rerank_score is not None else None
+    prob = _sigmoid(raw) if raw is not None else None
+    info = {
+        "top_score": top.score,
+        "rerank_score": raw,
+        "rerank_prob": round(prob, 4) if prob is not None else None,
+        "lexical_coverage": round(coverage, 3),
+        "lexical_matches": matches,
+    }
+    # Strong reranker confidence is enough on its own.
+    if raw is not None and raw >= settings.REFUSE_SCORE_THRESHOLD:
+        info["gate_reason"] = "reranker_logit"
+        return True, info
+    # Otherwise require both a non-negligible reranker probability (or no reranker score,
+    # e.g. RRF-only fallback) and concrete lexical evidence from the question in the chunk.
+    strong_lexical = (
+        matches >= settings.REFUSE_MIN_LEXICAL_MATCHES
+        and coverage >= settings.REFUSE_MIN_LEXICAL_COVERAGE
+    )
+    if strong_lexical:
+        if raw is None or (prob is not None and prob >= settings.REFUSE_PROB_THRESHOLD):
+            info["gate_reason"] = "lexical_plus_reranker"
+            return True, info
+    if raw is None and top.score >= settings.REFUSE_SCORE_THRESHOLD:
+        info["gate_reason"] = "rrf_score"
+        return True, info
+    info["gate_reason"] = "refused_low_relevance"
+    return False, info
+
+
 def answer_question(req: ChatRequest) -> ChatResponse:
     """Execute complete grounded answering pipeline."""
     # 1. Query rewrite
@@ -112,9 +172,10 @@ def answer_question(req: ChatRequest) -> ChatResponse:
     # 2. Retrieve top chunks (subject-scoped when a subject is selected)
     hits = retrieve(query, topic=req.topic_scope, mode="hybrid_rerank", subject_id=req.subject_id)
 
-    # 3. Gate 1: Reranker score refusal threshold
+    # 3. Gate 1: Relevance refusal gate (reranker score + lexical evidence)
+    relevant, gate_info = _relevance_gate(req.question, hits, alt_question=query)
     top_score = hits[0].score if hits else -99.0
-    if not hits or top_score < settings.REFUSE_SCORE_THRESHOLD:
+    if not relevant:
         outside_note = None
         if req.allow_outside and llm_available("gen"):
             prompt = (
@@ -132,7 +193,7 @@ def answer_question(req: ChatRequest) -> ChatResponse:
             citations=[],
             covered=False,
             outside_note=outside_note,
-            debug={"top_score": top_score, "retrieved": [h.chunk.id for h in hits]},
+            debug={**gate_info, "retrieved": [h.chunk.id for h in hits]},
         )
 
     # 4. Learner context adaptation

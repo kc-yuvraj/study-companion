@@ -54,6 +54,8 @@ export function PracticeView({
   const [starting, setStarting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [quiz, setQuiz] = useState<{ quizId: string; questions: QuestionPublic[] } | null>(null)
+  const [quizProgress, setQuizProgress] = useState<{ answered: number; total: number; submitted: boolean } | null>(null)
+  const [confirmLeave, setConfirmLeave] = useState(false)
 
   useEffect(() => {
     if (!active.some((s) => s.subject_id === subjectId)) {
@@ -71,10 +73,14 @@ export function PracticeView({
         types: ['mcq', 'short', 'numerical'], mode, difficulty: 'adaptive',
       })
       if (!res.questions.length) {
-        const message = 'No questions are available for this selection yet. Try another subject or mode.'
+        const message = mode === 'diagnostic'
+          ? 'No diagnostic questions are ready for this subject yet. Questions are generated from your course material when AI generation is available — wait a moment and try again, or use Flashcards.'
+          : 'No practice questions are ready for this subject yet. Questions are generated from your uploaded material when AI generation is available — wait a moment and try again, or use Flashcards.'
         setError(message); notify(message); return
       }
       setQuiz({ quizId: res.quiz_id, questions: res.questions })
+      setQuizProgress(null)
+      setConfirmLeave(false)
       setPhase('running')
       window.scrollTo({ top: 0, behavior: 'smooth' })
     } catch (err) {
@@ -87,6 +93,12 @@ export function PracticeView({
 
   const restart = () => {
     setPhase('setup'); setQuiz(null); setError(null)
+    setQuizProgress(null); setConfirmLeave(false)
+  }
+
+  const requestLeave = () => {
+    if (quizProgress?.submitted) restart()
+    else setConfirmLeave(true)
   }
 
   if (phase === 'running' && quiz) {
@@ -97,8 +109,24 @@ export function PracticeView({
             <p className="kicker">Practice · Quiz</p>
             <h1>{MODES.find((m) => m.id === mode)?.title || 'Quiz'}</h1>
           </div>
-          <button type="button" className="btn btn-quiet btn-sm" onClick={restart}><ArrowLeft size={15} /> Leave quiz</button>
+          <button type="button" className="btn btn-quiet btn-sm" onClick={requestLeave}><ArrowLeft size={15} /> Leave quiz</button>
         </header>
+        {confirmLeave && (
+          <div className="leave-confirm" role="alert">
+            <div>
+              <strong>Leave this unfinished quiz?</strong>
+              <p className="small">Your answers so far won&apos;t be saved or graded.</p>
+            </div>
+            <div className="leave-confirm-actions">
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setConfirmLeave(false)}>
+                Keep working
+              </button>
+              <button type="button" className="btn btn-danger btn-sm" onClick={restart}>
+                Leave and discard
+              </button>
+            </div>
+          </div>
+        )}
         <QuizRunner
           quizId={quiz.quizId}
           questions={quiz.questions}
@@ -111,6 +139,7 @@ export function PracticeView({
           secondaryLabel="Back to Today"
           onSecondary={() => onGo('today')}
           onSubmitted={onRefresh}
+          onProgressChange={setQuizProgress}
         />
       </div>
     )

@@ -51,11 +51,13 @@ export interface ChatMessage {
   citations?: Citation[]
   concepts?: ConceptRef[]
   covered?: boolean
+  outsideNote?: string | null
   checkQuestion?: QuestionPublic | null
   checkQuizId?: string | null
   imageUrl?: string | null
   pending?: boolean
   error?: boolean
+  failed?: boolean
 }
 
 export interface WeakPrereq {

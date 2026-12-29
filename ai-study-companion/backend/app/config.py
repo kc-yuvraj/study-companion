@@ -94,7 +94,13 @@ class Settings(BaseSettings):
     RRF_K: int = 60
     RERANK_CANDIDATES: int = 20
     RERANK_TOP_N: int = 5
-    REFUSE_SCORE_THRESHOLD: float = 0.35  # tune on dev split
+    REFUSE_SCORE_THRESHOLD: float = 0.35  # reranker logit that is accepted regardless of lexical overlap
+    # Long reading passages can have a modest reranker logit even when the answer is clearly
+    # present. Accept a hit with a small positive-ish reranker probability when enough of the
+    # question's content terms appear in the top chunk; unrelated questions stay refused.
+    REFUSE_PROB_THRESHOLD: float = 0.02
+    REFUSE_MIN_LEXICAL_COVERAGE: float = 0.5
+    REFUSE_MIN_LEXICAL_MATCHES: int = 2
 
     # ------------------------------------------------------------------ #
     # Concept / question dedup

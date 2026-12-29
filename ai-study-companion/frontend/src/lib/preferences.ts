@@ -2,15 +2,38 @@ import { useEffect, useState } from 'react'
 
 export type ThemePreference = 'light' | 'dark' | 'system'
 export type FlashcardDeckPreference = 8 | 15 | 30 | 'all'
+export type VoicePreference =
+  | 'en-IN-NeerjaExpressiveNeural'
+  | 'en-IN-PrabhatNeural'
+  | 'en-US-AriaNeural'
+  | 'en-US-GuyNeural'
+export type SpeechRatePreference = 0.9 | 1.0 | 1.15 | 1.25
+
+export interface VoiceOption {
+  id: VoicePreference
+  label: string
+  language: 'en-IN' | 'en-US'
+  gender: 'Female' | 'Male'
+}
 
 export interface AppPreferences {
   theme: ThemePreference
   flashcardDeck: FlashcardDeckPreference
   quizLength: number
+  autoSpeak: boolean
+  voice: VoicePreference
+  speechRate: SpeechRatePreference
 }
 
 export const FLASHCARD_DECK_OPTIONS: FlashcardDeckPreference[] = [8, 15, 30, 'all']
 export const QUIZ_LENGTH_OPTIONS = [3, 5, 8, 10]
+export const VOICE_OPTIONS: VoiceOption[] = [
+  { id: 'en-IN-NeerjaExpressiveNeural', label: 'India English · Female (Neerja, expressive)', language: 'en-IN', gender: 'Female' },
+  { id: 'en-IN-PrabhatNeural', label: 'India English · Male (Prabhat)', language: 'en-IN', gender: 'Male' },
+  { id: 'en-US-AriaNeural', label: 'US English · Female (Aria)', language: 'en-US', gender: 'Female' },
+  { id: 'en-US-GuyNeural', label: 'US English · Male (Guy)', language: 'en-US', gender: 'Male' },
+]
+export const SPEECH_RATE_OPTIONS: SpeechRatePreference[] = [0.9, 1.0, 1.15, 1.25]
 
 const STORAGE_KEY = 'study-companion:preferences'
 const PREFERENCES_EVENT = 'study-companion:preferences-changed'
@@ -19,6 +42,9 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   theme: 'system',
   flashcardDeck: 8,
   quizLength: 5,
+  autoSpeak: false,
+  voice: 'en-IN-NeerjaExpressiveNeural',
+  speechRate: 1.0,
 }
 
 let themeListenerAttached = false
@@ -43,7 +69,15 @@ function normalizePreferences(raw: unknown): AppPreferences {
     : DEFAULT_PREFERENCES.flashcardDeck
   const quizRaw = Number(value.quizLength)
   const quizLength = QUIZ_LENGTH_OPTIONS.includes(quizRaw) ? quizRaw : DEFAULT_PREFERENCES.quizLength
-  return { theme, flashcardDeck, quizLength }
+  const autoSpeak = value.autoSpeak === true
+  const voice = VOICE_OPTIONS.some((option) => option.id === value.voice)
+    ? value.voice as VoicePreference
+    : DEFAULT_PREFERENCES.voice
+  const rateRaw = Number(value.speechRate)
+  const speechRate = SPEECH_RATE_OPTIONS.includes(rateRaw as SpeechRatePreference)
+    ? rateRaw as SpeechRatePreference
+    : DEFAULT_PREFERENCES.speechRate
+  return { theme, flashcardDeck, quizLength, autoSpeak, voice, speechRate }
 }
 
 export function loadPreferences(): AppPreferences {

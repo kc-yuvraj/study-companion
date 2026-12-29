@@ -34,6 +34,14 @@ class Chunk(BaseModel):
     def _normalize_subject_id(cls, value):
         return normalize_subject_id(value)
 
+    @field_validator("text", "source_title", mode="before")
+    @classmethod
+    def _clean_text(cls, value):
+        if isinstance(value, str):
+            from app.services.text_norm import clean_extracted_text
+            return clean_extracted_text(value)
+        return value
+
 
 class Citation(BaseModel):
     """A source citation attached to an answer or feedback item."""

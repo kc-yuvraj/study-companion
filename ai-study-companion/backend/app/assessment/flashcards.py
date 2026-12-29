@@ -5,6 +5,7 @@ Revision flashcard generation for student's weakest concepts using retrieved sou
 from __future__ import annotations
 
 import logging
+import re
 from typing import Optional
 
 from pydantic import BaseModel
@@ -17,8 +18,70 @@ from app.retrieval.index import get_index
 from app.retrieval.search import retrieve
 from app.schemas import Citation, Flashcard
 from app.services.lessons import citations_for_concept, first_sentences, get_lesson
+from app.services.text_match import semantic_terms
+from app.services.text_norm import clean_extracted_text
 
 logger = logging.getLogger(__name__)
+
+_METADATA_LINE_RE = re.compile(
+    r"^\s*(chapter|unit|lesson|part|page|grade|book|name|date|class|subject)\b[\s:.\-]*",
+    re.IGNORECASE,
+)
+
+
+def _extractive_flashcard(concept_name: str, chunk_text: str, source_title: str = "") -> tuple[str, str]:
+    """Build a content-based offline flashcard instead of a generic 'key idea' card."""
+    cleaned = clean_extracted_text(chunk_text or "")
+    title_norm = re.sub(r"\s+", " ", (source_title or "").strip().lower())
+    title_terms = semantic_terms(source_title or "")
+    lines = [line.strip() for line in cleaned.split("\n") if line.strip()]
+
+    def _is_metadata_line(line: str) -> bool:
+        low = line.lower().strip()
+        if _METADATA_LINE_RE.match(low):
+            return True
+        if title_norm and (low == title_norm or low.startswith(title_norm)):
+            return True
+        line_terms = semantic_terms(line)
+        if title_terms and line_terms and len(line_terms & title_terms) / len(line_terms) >= 0.7:
+            return True
+        return False
+
+    body_lines = [
+        line for line in lines
+        if not _is_metadata_line(line) and len(line.split()) >= 5
+    ]
+    body = " ".join(body_lines) if body_lines else re.sub(r"\s+", " ", cleaned)
+    sentences = [
+        re.sub(r"\s+", " ", sent).strip()
+        for sent in re.split(r"(?<=[.!?])\s+", body)
+        if len(sent.strip()) >= 25
+    ]
+    name_terms = semantic_terms(concept_name)
+    if not sentences:
+        back = re.sub(r"\s+", " ", cleaned).strip()[:360] or f"Review {concept_name} in your notes."
+        return f"What does your material say about {concept_name}?", back
+    scored: list[tuple[float, str]] = []
+    for sent in sentences:
+        s_terms = semantic_terms(sent)
+        overlap = len(name_terms & s_terms) if name_terms else 0
+        title_overlap = (len(s_terms & title_terms) / len(s_terms)) if (title_terms and s_terms) else 0.0
+        # Sentences that only echo the document title/metadata should not become the answer.
+        metadata_penalty = 2.0 if (title_overlap >= 0.7 and overlap == 0) else 0.0
+        length_bonus = 0.5 if 10 <= len(sent.split()) <= 45 else 0.0
+        scored.append((overlap * 2.0 + length_bonus - metadata_penalty, sent))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    chosen = [scored[0][1]]
+    if len(scored) > 1:
+        candidate = f"{chosen[0]} {scored[1][1]}"
+        if scored[1][0] >= scored[0][0] - 0.75 and len(candidate.split()) <= 55:
+            chosen.append(scored[1][1])
+    back = " ".join(chosen).strip()[:440]
+    front = (
+        f"What does your material say about {concept_name}?"
+        if concept_name else "What is the main point of this source?"
+    )
+    return front, back
 
 _flashcard_cache: dict[str, list[Flashcard]] = {}
 _flashcard_concept_cache: dict[str, Flashcard] = {}
@@ -98,22 +161,28 @@ def make_flashcards(
             continue
 
         card: Flashcard | None = None
-        if llm_available("gen") and lesson.get("summary"):
+        if llm_available("gen") and (chunk.text or "").strip():
             prompt = (
-                f'Create a high-yield study flashcard for the concept "{cname}" based strictly on this source:\n'
-                f"{chunk.text}\n\n"
-                'Return JSON: {"front": "Concise conceptual question or prompt", "back": "Direct, clear answer"}'
+                f'Create one high-yield study flashcard for the concept "{cname}" using ONLY the source excerpt below.\n'
+                "The question must ask something specific that the excerpt answers (never 'What is the key idea?'). "
+                "The answer must be a direct 1-2 sentence explanation grounded in the excerpt, not metadata or just the concept name.\n\n"
+                f"SOURCE:\n{chunk.text[:1500]}\n\n"
+                'Return JSON: {"front": "specific question", "back": "direct answer from the source"}'
             )
             try:
                 res: _FlashOut = chat_json(prompt, _FlashOut, role="gen", temperature=0.2)
-                card = Flashcard(front=res.front, back=res.back, concept_id=cid, citation=cite)
+                if res.front.strip() and res.back.strip():
+                    card = Flashcard(front=res.front.strip(), back=res.back.strip(), concept_id=cid, citation=cite)
             except Exception as exc:
                 logger.warning("Flashcard generation failed for %s: %s", cid, exc)
 
         if card is None:
-            # Offline/demo fallback: use the authored lesson summary and top source snippet.
-            front = f"Explain: {cname}. What is the key idea?"
-            back = lesson.get("summary") or first_sentences(chunk.text, max_sentences=2)
+            # Offline/demo fallback: extract the most relevant sentence(s) from the source chunk.
+            if lesson.get("summary"):
+                front = f"What is the key idea of {cname}?"
+                back = lesson["summary"]
+            else:
+                front, back = _extractive_flashcard(cname, chunk.text, chunk.source_title or "")
             card = Flashcard(front=front, back=back, concept_id=cid, citation=cite)
 
         _flashcard_concept_cache[concept_cache_key] = card

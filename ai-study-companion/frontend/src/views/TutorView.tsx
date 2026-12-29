@@ -4,6 +4,7 @@ import type { Citation, SubjectSummary } from '../types'
 import { AskTutor } from '../components/AskTutor'
 import { TeachMeRunner } from '../components/TeachMeRunner'
 import { TeachBackRunner } from '../components/TeachBackRunner'
+import { stopSpeaking } from '../utils/speech'
 
 export interface TutorIntent {
   mode: 'ask' | 'teach' | 'teachback'
@@ -38,6 +39,11 @@ export function TutorView({
   useEffect(() => {
     if (intent?.mode) setMode(intent.mode)
   }, [intent?.nonce])
+
+  // Switching between Ask / Teach Me / Teach It Back stops any read-aloud audio.
+  useEffect(() => {
+    stopSpeaking()
+  }, [mode])
 
   const teachIntent = intent?.mode === 'teach'
     ? { conceptId: intent.conceptId, subjectId: intent.subjectId, nonce: intent.nonce }

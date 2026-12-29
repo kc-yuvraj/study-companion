@@ -9,6 +9,7 @@ import base64
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 import threading
 import time
@@ -277,6 +278,39 @@ def chat(messages: list[dict], role: str = "gen", temperature: float = 0.3,
     raise last_exc
 
 
+_JSON_FENCE_RE = re.compile(r"```(?:[A-Za-z0-9_+-]+)?[ \t]*\r?\n?(.*?)```", re.DOTALL)
+_JSON_ONLY_REMINDER = (
+    "\nReturn ONLY one valid JSON object matching the requested schema. "
+    "No markdown fences, no commentary, nothing before or after the JSON."
+)
+
+
+def _strip_json_fences(raw: str) -> str:
+    """Extract the JSON payload from a model reply that may use markdown fences or prose."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    blocks = _JSON_FENCE_RE.findall(text)
+    if blocks:
+        # Prefer the first fenced block that looks like JSON; otherwise use the first block.
+        for block in blocks:
+            candidate = block.strip()
+            if candidate.startswith(("{", "[")):
+                return candidate
+        text = blocks[0].strip()
+    elif text.startswith("```"):
+        text = re.sub(r"^```[A-Za-z0-9_+-]*[ \t]*\r?\n?", "", text)
+        text = re.sub(r"\r?\n?```\s*$", "", text).strip()
+    # Trim any explanatory prose before/after the JSON value.
+    starts = [i for i in (text.find("{"), text.find("[")) if i != -1]
+    if starts:
+        start = min(starts)
+        end = max(text.rfind("}"), text.rfind("]"))
+        if end > start and (start > 0 or end < len(text) - 1):
+            text = text[start:end + 1]
+    return text.strip()
+
+
 def chat_json(prompt: str, model_cls: Type[T], role: str = "gen",
               system: Optional[str] = None, temperature: float = 0.2,
               retries: int = 2) -> T:
@@ -292,11 +326,7 @@ def chat_json(prompt: str, model_cls: Type[T], role: str = "gen",
     last_err: Exception = RuntimeError("no attempt")
     for attempt in range(retries + 1):
         raw = chat(messages, role=role, temperature=temperature)
-        # Strip markdown fences if present
-        text = raw.strip()
-        if text.startswith("```"):
-            lines = text.splitlines()
-            text = "\n".join(lines[1:-1]) if len(lines) > 2 else text
+        text = _strip_json_fences(raw)
         try:
             return model_cls.model_validate_json(text)
         except Exception as exc:
@@ -311,7 +341,29 @@ def chat_json(prompt: str, model_cls: Type[T], role: str = "gen",
     raise ValueError(f"chat_json failed after {retries + 1} attempts: {last_err}")
 
 
-def vision(prompt: str, image_path: str, role: str = "vision") -> str:
+_IMAGE_MIME_BY_SUFFIX = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+
+def _detect_image_mime(image_path: str, img_bytes: bytes) -> str:
+    """Use the real image bytes first, then the file suffix, so data URLs are always valid."""
+    if img_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if img_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if img_bytes[:4] == b"RIFF" and img_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    if img_bytes[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    return _IMAGE_MIME_BY_SUFFIX.get(Path(image_path).suffix.lower(), "image/jpeg")
+
+
+def vision(prompt: str, image_path: str, role: str = "vision", max_tokens: int = 1800) -> str:
     """Send an image + text prompt to a vision-capable model."""
     configs = _role_configs(role)
     if not configs:
@@ -321,9 +373,7 @@ def vision(prompt: str, image_path: str, role: str = "vision") -> str:
     img_bytes = Path(image_path).read_bytes()
     img_b64 = base64.b64encode(img_bytes).decode()
     img_sha = hashlib.sha256(img_bytes).hexdigest()[:16]
-    suffix = Path(image_path).suffix.lower()
-    mime = {"jpg": "image/jpeg", "jpeg": "image/jpeg",
-            "png": "image/png", "webp": "image/webp"}.get(suffix.lstrip("."), "image/jpeg")
+    mime = _detect_image_mime(image_path, img_bytes)
 
     messages: list[dict] = [
         {
@@ -337,7 +387,7 @@ def vision(prompt: str, image_path: str, role: str = "vision") -> str:
     ]
     last_exc: Exception = LLMUnavailableError("Vision provider failed")
     for base_url, api_key, model in configs:
-        ckey = _cache_key(role, model, 0.1, [{"prompt": prompt}], img_sha)
+        ckey = _cache_key(role, f"{model}|{base_url}", 0.1, [{"prompt": prompt}], img_sha)
         cached = _cache_get(ckey)
         if cached is not None:
             return cached
@@ -345,7 +395,7 @@ def vision(prompt: str, image_path: str, role: str = "vision") -> str:
             t0 = time.perf_counter()
             result = _call_with_retry(
                 _get_client(base_url, api_key), model, messages,
-                temperature=0.1, max_tokens=1400,
+                temperature=0.1, max_tokens=max_tokens,
                 extra_body=({"chat_template_kwargs": {"enable_thinking": False}}
                             if "integrate.api.nvidia.com" in base_url and settings.NVIDIA_DISABLE_THINKING else None),
             )
@@ -359,25 +409,35 @@ def vision(prompt: str, image_path: str, role: str = "vision") -> str:
 
 
 def vision_json(prompt: str, model_cls: Type[T], image_path: str,
-                retries: int = 1) -> T:
-    """Vision call returning validated JSON."""
+                retries: int = 1, max_tokens: int = 2800) -> T:
+    """Vision call returning validated JSON.
+
+    Strips markdown code fences/prose before parsing and retries once with a stricter
+    JSON-only instruction when the reply cannot be parsed or fails schema validation.
+    """
     last_err: Exception = RuntimeError("no attempt")
     raw = ""
     for attempt in range(retries + 1):
-        raw = vision(
-            prompt + "\nReturn ONLY valid JSON. No markdown fences.",
-            image_path,
-        )
-        text = raw.strip()
-        if text.startswith("```"):
-            lines = text.splitlines()
-            text = "\n".join(lines[1:-1]) if len(lines) > 2 else text
+        if attempt == 0:
+            request_prompt = prompt + _JSON_ONLY_REMINDER
+        else:
+            request_prompt = (
+                prompt
+                + "\n\nYour previous reply could not be parsed as valid JSON. "
+                "Reply with ONLY the JSON object now: no markdown code fences, no explanation, "
+                "escape every string properly, and use exactly the requested fields and values."
+                + _JSON_ONLY_REMINDER
+            )
+        raw = vision(request_prompt, image_path, max_tokens=max_tokens)
+        text = _strip_json_fences(raw)
         try:
             return model_cls.model_validate_json(text)
         except Exception as exc:
             last_err = exc
             logger.warning("vision_json parse error (attempt %d): %s", attempt + 1, exc)
-    raise ValueError(f"vision_json failed: {last_err}; raw={raw[:300]}")
+    raise ValueError(
+        f"vision_json failed after {retries + 1} attempts: {last_err}; raw={raw[:300]}"
+    )
 
 
 # ------------------------------------------------------------------ #

@@ -1,15 +1,20 @@
 import { useEffect, useState } from 'react'
-import { Loader2, Monitor, Moon, Settings, Sun, Trash2, X } from 'lucide-react'
+import { Loader2, Monitor, Moon, Settings, Square, Sun, Trash2, Volume2, X } from 'lucide-react'
 import { api, DEMO_STUDENT_ID } from '../api'
 import type { DashboardData } from '../types'
 import {
   clearAppLocalCache,
   FLASHCARD_DECK_OPTIONS,
   QUIZ_LENGTH_OPTIONS,
+  SPEECH_RATE_OPTIONS,
   usePreferences,
+  VOICE_OPTIONS,
   type FlashcardDeckPreference,
+  type SpeechRatePreference,
   type ThemePreference,
+  type VoicePreference,
 } from '../lib/preferences'
+import { useSpeech } from '../utils/speech'
 
 interface SettingsModalProps {
   open: boolean
@@ -36,14 +41,17 @@ export function SettingsModal({
   const [goalSaving, setGoalSaving] = useState(false)
   const [goalError, setGoalError] = useState<string | null>(null)
   const [clearConfirm, setClearConfirm] = useState(false)
+  const { active: speakingKey, speak, stop: stopSpeech } = useSpeech()
 
   useEffect(() => {
     if (open) {
       setGoalDraft(String(dailyMinutes))
       setGoalError(null)
       setClearConfirm(false)
+    } else {
+      stopSpeech()
     }
-  }, [open, dailyMinutes])
+  }, [open, dailyMinutes, stopSpeech])
 
   useEffect(() => {
     if (!open) return
@@ -162,6 +170,68 @@ export function SettingsModal({
 
           <section className="settings-section">
             <div>
+              <h3>Voice</h3>
+              <p className="muted small">
+                Teacher replies and lessons can be read aloud with a natural neural voice. If the voice server is
+                unreachable or you are offline, your browser&apos;s own English voice takes over automatically.
+              </p>
+            </div>
+            <div className="settings-grid">
+              <label className="field">
+                <span>Teacher voice</span>
+                <select
+                  value={prefs.voice}
+                  onChange={(e) => updatePrefs({ voice: e.target.value as VoicePreference })}
+                >
+                  {VOICE_OPTIONS.map((option) => (
+                    <option key={option.id} value={option.id}>{option.label}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                <span>Speech speed</span>
+                <select
+                  value={String(prefs.speechRate)}
+                  onChange={(e) => updatePrefs({ speechRate: Number(e.target.value) as SpeechRatePreference })}
+                >
+                  {SPEECH_RATE_OPTIONS.map((rate) => (
+                    <option key={rate} value={String(rate)}>
+                      {rate === 1 ? '1.0×' : `${rate}×`}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={prefs.autoSpeak}
+                onChange={(e) => updatePrefs({ autoSpeak: e.target.checked })}
+              />
+              <span>
+                <strong>Voice mode: auto-speak tutor replies and lessons</strong>
+                <span className="muted small"> Off by default. When on, microphone questions send automatically and replies are read aloud.</span>
+              </span>
+            </label>
+            <div>
+              <button
+                type="button"
+                className={`btn btn-ghost btn-sm ${speakingKey === 'settings-voice-preview' ? 'is-speaking' : ''}`}
+                onClick={() => {
+                  if (speakingKey === 'settings-voice-preview') stopSpeech()
+                  else speak('settings-voice-preview', 'Hello! This is how I will read your lessons and tutor replies. Entropy measures how energy spreads out.')
+                }}
+                aria-label={speakingKey === 'settings-voice-preview' ? 'Stop voice preview' : 'Test the selected voice'}
+              >
+                {speakingKey === 'settings-voice-preview'
+                  ? <><Square size={12} fill="currentColor" /> Stop preview</>
+                  : <><Volume2 size={14} /> Test voice</>}
+              </button>
+            </div>
+          </section>
+
+          <section className="settings-section">
+            <div>
               <h3>Daily study goal</h3>
               <p className="muted small">Saved to {studentName}&apos;s learner profile.</p>
             </div>
@@ -225,7 +295,7 @@ export function SettingsModal({
               </div>
             ) : (
               <div className="settings-confirm" role="alert">
-                <span>Reset theme, deck size, quiz length, and daily-goal drafts stored in this browser?</span>
+                <span>Reset theme, voice, deck size, quiz length, and daily-goal drafts stored in this browser?</span>
                 <div className="settings-confirm-actions">
                   <button type="button" className="btn btn-ghost btn-sm" onClick={() => setClearConfirm(false)}>
                     Cancel

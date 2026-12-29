@@ -19,7 +19,8 @@ from pydantic import BaseModel
 from app.config import settings
 from app.llm import chat_json, llm_available
 from app.schemas import QuestionFull
-from app.services.text_match import rubric_point_present
+from app.services.text_match import rubric_point_present, semantic_terms
+from app.services.text_norm import clean_extracted_text
 
 logger = logging.getLogger(__name__)
 
@@ -150,23 +151,40 @@ def _looks_like_gibberish(answer: str) -> bool:
 
 def _normalize_for_quote(text: str) -> str:
     """Case/whitespace-insensitive normalisation for verifying LLM evidence quotes."""
-    cleaned = (text or "").replace("’", "'").replace("‘", "'").replace("—", "-").replace("–", "-")
+    cleaned = clean_extracted_text(text or "")
     cleaned = re.sub(r"\s+", " ", cleaned).strip().lower()
     return cleaned.strip(" .,;:!?\"'`")
 
 
 def _quote_is_valid(quote: str, answer: str) -> bool:
-    """A quote must actually occur in the answer and be substantive enough to prove a point."""
+    """A quote must be grounded in the student's answer and substantive enough to prove a point.
+
+    Exact (normalized) substrings pass immediately. A lightly reordered/inflected quote also
+    passes when almost all of its canonical content terms and every number occur in the answer,
+    which avoids penalizing a correct paraphrase because the model normalized punctuation or
+    grammar. Unsupported or reference-only quotes still fail.
+    """
     q = _normalize_for_quote(quote)
     a = _normalize_for_quote(answer)
-    if not q or q not in a:
+    if not q or not a:
         return False
+    words = re.findall(r"[a-z0-9]+", q)
     # Do not let one-word/keyword echoes count as proof, but allow a
     # substantive one-word answer when the quote is the whole answer.
-    words = re.findall(r"[a-z0-9]+", q)
     if len(words) < 2:
-        return len(q) >= 8 or (q == a and len(a) >= 3)
-    return True
+        return q in a and (len(q) >= 8 or (q == a and len(a) >= 3))
+    if q in a:
+        return True
+    q_terms = semantic_terms(quote)
+    a_terms = semantic_terms(answer)
+    if len(q_terms) < 2:
+        return False
+    q_nums = set(re.findall(r"\d+(?:\.\d+)?", q))
+    a_nums = set(re.findall(r"\d+(?:\.\d+)?", a))
+    if not q_nums.issubset(a_nums):
+        return False
+    matched = len(q_terms & a_terms)
+    return matched >= 2 and matched / len(q_terms) >= 0.8
 
 
 def _enforce_quote_backed_points(points: list[_GradePoint], rubric: list[str], answer: str) -> list[int]:
@@ -437,13 +455,14 @@ def grade_answer(
             f"Reference answer: {q.answer}\n"
             f"Rubric key points:\n{rubric_text}\n\n"
             f"Student answer:\n{answer}\n\n"
-            "Grade ONLY what the student's answer actually says. For every rubric point, return one object:\n"
+            "Grade the MEANING of the student's answer, not its exact wording. For every rubric point, return one object:\n"
             '  {"present": 0 or 1, "quote": "<exact verbatim quote from the Student answer>"}\n\n'
-            "STRICT RULES:\n"
-            "- If present=1, quote MUST be copied word-for-word from the Student answer (not the reference answer, not paraphrased).\n"
-            "- The quote must genuinely prove that the rubric point is explained, not merely contain a keyword or repeat the question.\n"
-            "- If the answer is repetitive, incoherent, off-topic, or just restates terms without explaining, set present=0 for every point.\n"
-            "- If a rubric point is absent or only implied, set present=0 and quote=\"\".\n"
+            "GRADING RULES:\n"
+            "- Judge whether the student's answer expresses the IDEA in the rubric point. Accept correct paraphrases, common synonyms, simpler wording, and mathematically equivalent statements or formulas (for example 'below zero' = 'negative', 'on its own' = 'spontaneous', 'overall disorder goes up' = 'total entropy increases', or a rearranged but equivalent equation). Do not require the reference answer's vocabulary.\n"
+            "- If present=1, quote MUST be copied word-for-word from the Student answer (not the reference answer, not paraphrased in the quote field).\n"
+            "- The quoted words must genuinely support the rubric point, not merely contain a keyword or repeat the question without explaining it.\n"
+            "- If the answer is repetitive, incoherent, off-topic, nonsensical, or just lists technical terms without a clear explanation, set present=0 for every point.\n"
+            "- If a rubric point is absent, missing a required cause/effect, or only a bare keyword with no supporting explanation, set present=0 and quote=\"\".\n"
             "- Return exactly one object per rubric point, in the same order.\n"
             "Also identify the main misconception if any, or null.\n"
             'Return JSON exactly: {"points":[{"present":0,"quote":""}, ...],"misconception":"...or null"}'
@@ -455,8 +474,10 @@ def grade_answer(
                 _GradeOut,
                 role="gen",
                 system=(
-                    "You are a strict grading assistant. Never award a rubric point without a verbatim "
-                    "supporting quote from the student's answer. Nonsense or repeated words must score zero."
+                    "You are a fair, strict grading assistant. Judge the student's meaning against each "
+                    "rubric point: accept correct paraphrases, synonyms, and equivalent formulas. Never "
+                    "award a rubric point without a verbatim supporting quote from the student's answer. "
+                    "Vague, unsupported, off-topic, or nonsensical answers must score zero."
                 ),
                 temperature=0.0,
             )

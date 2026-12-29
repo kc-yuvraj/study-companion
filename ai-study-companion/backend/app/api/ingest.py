@@ -9,12 +9,14 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import secrets
 import shutil
 import threading
 import time
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -147,6 +149,14 @@ def _validate_resource_filename(filename: str) -> None:
 def _ingest_image(image_path: Path, filename: str, subject_id: str) -> list[Chunk]:
     """Caption an uploaded image with the vision model and return one figure chunk."""
     from app.ingestion.figures import caption_image
+    from app.llm import llm_available
+
+    if not llm_available("vision"):
+        raise ValueError(
+            "Image notes need a vision model. Configure VISION_API_KEY and VISION_MODEL "
+            "(for example the Gemini AI Studio OpenAI-compatible endpoint) in backend/.env. "
+            "PDFs, slides, and text resources still work without vision."
+        )
 
     media_folder = settings.MEDIA_DIR / "uploads"
     media_folder.mkdir(parents=True, exist_ok=True)
@@ -182,42 +192,296 @@ def _atomic_write_json(path: Path, data: Any) -> None:
     os.replace(tmp, path)
 
 
+_FALLBACK_STOPWORDS = {
+    "the", "a", "an", "and", "or", "but", "if", "of", "to", "in", "on", "at", "by", "for",
+    "with", "from", "as", "is", "are", "was", "were", "be", "been", "being", "it", "its",
+    "this", "that", "these", "those", "he", "she", "his", "her", "they", "them", "their",
+    "we", "our", "you", "your", "me", "him", "who", "whom", "which", "what", "when",
+    "where", "why", "how", "all", "any", "both", "few", "many", "some", "such", "only",
+    "own", "same", "so", "than", "too", "very", "can", "will", "just", "should", "now",
+    "then", "there", "here", "up", "out", "off", "above", "between", "do", "does", "did",
+    "doing", "has", "had", "having", "no", "nor", "am", "my",
+    "about", "after", "again", "against", "almost", "along", "already", "also", "although",
+    "always", "among", "another", "answer", "around", "asked", "away", "because", "became",
+    "before", "began", "begin", "behind", "being", "below", "beside", "between", "both",
+    "came", "cannot", "chapter", "could", "did", "does", "done", "down", "during", "each",
+    "either", "else", "even", "ever", "every", "everything", "example", "explain", "figure",
+    "first", "found", "from", "further", "gave", "gets", "going", "good", "grade", "great",
+    "hand", "have", "having", "here", "herself", "himself", "however", "into", "itself",
+    "just", "keep", "know", "last", "later", "least", "lesson", "less", "like", "line",
+    "lines", "little", "made", "make", "many", "maybe", "mean", "more", "most", "much",
+    "must", "near", "need", "never", "next", "none", "nothing", "often", "once", "only",
+    "other", "ought", "over", "page", "part", "passage", "people", "perhaps", "place",
+    "question", "quite", "rather", "read", "really", "right", "said", "same", "saw", "say",
+    "section", "see", "seem", "seen", "several", "shall", "should", "show", "since", "some",
+    "something", "still", "story", "such", "take", "taken", "tell", "text", "than", "that",
+    "their", "them", "then", "there", "these", "they", "thing", "think", "this", "those",
+    "though", "three", "through", "time", "title", "told", "took", "toward", "under",
+    "until", "upon", "used", "using", "very", "want", "well", "went", "were", "what",
+    "when", "where", "which", "while", "who", "whole", "whose", "will", "with", "within",
+    "without", "word", "words", "would", "write", "your", "yourself",
+}
+
+# Common adjectives/adverbs/function-y words that are rarely useful as standalone concepts.
+# Kept separate from stopwords so phrases such as "White Rabbit" stay intact.
+_FALLBACK_WEAK_WORDS = {
+    "suddenly", "slowly", "quickly", "little", "large", "small", "long", "short", "good",
+    "bad", "old", "new", "young", "great", "high", "low", "deep", "near", "far", "early",
+    "late", "white", "black", "red", "blue", "green", "yellow", "dark", "light", "happy",
+    "sad", "quite", "rather", "really", "almost", "enough", "something", "nothing",
+    "anything", "everything", "someone", "anyone", "everyone", "towards", "across",
+    "behind", "beneath", "beside", "beyond", "around", "among", "inside", "outside",
+    "away", "back", "down", "again", "once", "twice", "soon", "later", "here", "where",
+    "would", "could", "should", "might", "shall", "whether", "every", "another", "other",
+    "others", "different", "several", "hundred", "thousand", "four", "five", "six",
+    "seven", "eight", "nine", "ten", "sentence", "paragraph", "author", "morning",
+    "evening", "night", "day", "time", "place", "thing", "things", "mother", "father",
+    "sister", "brother", "friend", "children", "child",
+}
+
+
+def _fallback_content_concepts(subject_chunks: list[Chunk], subject_id: str) -> list[dict[str, Any]]:
+    """Derive a handful of content-based concept names without an LLM.
+
+    Proper-noun phrases and repeated salient terms (excluding filename/title tokens) are
+    preferred over the document title so an uploaded chapter produces actual study topics
+    instead of a single concept named after the file.
+    """
+    if not subject_chunks:
+        return []
+    from app.ingestion.concepts import is_incidental_math, is_noise_concept, normalize_concept_name, slug
+    from app.services.text_match import semantic_terms
+
+    title_tokens: set[str] = set()
+    for chunk in subject_chunks:
+        for field in (chunk.source_title or "", Path(chunk.source.rsplit("/", 1)[-1]).stem):
+            title_tokens |= {w.lower() for w in re.findall(r"[A-Za-z0-9]+", field)}
+    generic_title_tokens = {"chapter", "grade", "unit", "lesson", "part", "book", "notes", "pdf", "doc", "final", "draft", "copy", "class"}
+
+    phrase_counts: Counter[str] = Counter()
+    phrase_display: dict[str, Counter[str]] = defaultdict(Counter)
+    phrase_chunks: dict[str, set[int]] = defaultdict(set)
+    word_counts: Counter[str] = Counter()
+    word_display: dict[str, Counter[str]] = defaultdict(Counter)
+    word_chunks: dict[str, set[int]] = defaultdict(set)
+    mid_cap_counts: Counter[str] = Counter()
+
+    for idx, chunk in enumerate(subject_chunks):
+        text = chunk.text or ""
+        for match in re.finditer(r"\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,}){0,2})\b", text):
+            surface = re.sub(r"\s+", " ", match.group(1)).strip()
+            words = surface.lower().split()
+            # Trim sentence-start words like "The" instead of discarding the whole phrase.
+            while words and words[0] in _FALLBACK_STOPWORDS:
+                words.pop(0)
+            while words and words[-1] in _FALLBACK_STOPWORDS:
+                words.pop()
+            if not words or any(w in generic_title_tokens for w in words):
+                continue
+            surface = " ".join(surface.split()[-len(words):])
+            key = " ".join(words)
+            if len(words) == 1:
+                before = text[: match.start()].rstrip()
+                if not before or before[-1] in '.!?"\n:;':
+                    continue  # sentence-start capital, handled by the word loop below
+            phrase_counts[key] += 1
+            phrase_display[key][surface] += 1
+            phrase_chunks[key].add(idx)
+        for match in re.finditer(r"\b[A-Za-z][A-Za-z'-]{3,}\b", text):
+            low = match.group(0).lower()
+            if low in _FALLBACK_STOPWORDS or len(low) < 4:
+                continue
+            word_counts[low] += 1
+            word_display[low][match.group(0)] += 1
+            word_chunks[low].add(idx)
+            if match.group(0)[:1].isupper():
+                before = text[: match.start()].rstrip()
+                if before and before[-1] not in '.!?"\n:;':
+                    mid_cap_counts[low] += 1
+
+    candidates: list[tuple[float, str, str]] = []  # (score, display_name, source_kind)
+    for key, count in phrase_counts.items():
+        words = key.split()
+        # Skip phrases made only of filename words (e.g. "Alice Chapter"), but keep
+        # real content phrases that merely share one title word.
+        if all(w in title_tokens for w in words):
+            continue
+        if len(words) == 1 and (mid_cap_counts.get(key, 0) == 0 or key in _FALLBACK_WEAK_WORDS):
+            continue
+        doc_freq = len(phrase_chunks[key])
+        multiword_bonus = 12.0 if len(words) > 1 else 0.0
+        score = count * 1.6 + doc_freq * 1.8 + multiword_bonus
+        surface = phrase_display[key].most_common(1)[0][0]
+        candidates.append((score, surface, "phrase"))
+    for low, count in word_counts.items():
+        if low in title_tokens:
+            # Filename words alone are not reliable concepts (avoids "Alice Chapter" style labels).
+            continue
+        if low in _FALLBACK_WEAK_WORDS and mid_cap_counts.get(low, 0) == 0:
+            continue
+        if mid_cap_counts.get(low, 0) == 0 and count < 3:
+            # Lowercase word must recur across the material to be a meaningful concept.
+            continue
+        doc_freq = len(word_chunks[low])
+        score = count * 1.2 + doc_freq * 1.5 + (2.0 if mid_cap_counts.get(low, 0) else 0.0)
+        surfaces = word_display[low]
+        # Prefer a proper-noun surface form when the word is capitalized mid-sentence.
+        surface = (
+            phrase_display[low].most_common(1)[0][0]
+            if mid_cap_counts.get(low, 0) and low in phrase_display
+            else surfaces.most_common(1)[0][0]
+        )
+        candidates.append((score, surface, "word"))
+
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    if len(subject_chunks) <= 1:
+        max_concepts = 2
+    else:
+        max_concepts = min(6, max(2, math.ceil(len(subject_chunks) * 0.55)))
+    chosen: list[tuple[str, str]] = []  # (display name, kind)
+    chosen_terms: list[set[str]] = []
+    for score, surface, kind in candidates:
+        name = normalize_concept_name(surface)
+        if not name or len(name) > 60 or is_noise_concept(name) or is_incidental_math(name, subject_id):
+            continue
+        terms = semantic_terms(name)
+        if not terms:
+            continue
+        # Avoid near-duplicates such as "White Rabbit" and "Rabbit".
+        if any(terms <= existing or existing <= terms for existing in chosen_terms):
+            continue
+        if kind == "word" and any(terms <= semantic_terms(prev_name) for prev_name, _ in chosen):
+            continue
+        chosen.append((name, kind))
+        chosen_terms.append(terms)
+        if len(chosen) >= max_concepts:
+            break
+    if not chosen:
+        # Very short/odd upload: fall back to the most salient cleaned words in the text.
+        combined = " ".join(c.text for c in subject_chunks)
+        top = semantic_terms(combined)
+        if not top:
+            return []
+        chosen = [(normalize_concept_name(w.replace("_", " ")), "word") for w in sorted(top)[:2]]
+        chosen = [(name, kind) for name, kind in chosen if name]
+        chosen_terms = [semantic_terms(name) for name, _ in chosen]
+        if not chosen:
+            return []
+
+    # Assign chunks to concepts by phrase/token overlap (max 2 concepts per chunk).
+    assignment: list[list[str]] = [[] for _ in subject_chunks]
+    counts = [0] * len(chosen)
+    for idx, chunk in enumerate(subject_chunks):
+        text_low = (chunk.text or "").lower()
+        chunk_terms = semantic_terms(chunk.text or "")
+        scored: list[tuple[float, int]] = []
+        for ci, (name, _) in enumerate(chosen):
+            phrase = name.lower()
+            exact = bool(re.search(rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])", text_low))
+            terms = chosen_terms[ci]
+            shared = len(terms & chunk_terms)
+            if exact or shared:
+                score = (2.0 if exact else 0.0) + shared
+                scored.append((score, ci))
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        picked: list[str] = []
+        for _, ci in scored:
+            terms = chosen_terms[ci]
+            shared = len(terms & chunk_terms)
+            exact = chosen[ci][0].lower() in text_low
+            if not exact and shared < math.ceil(len(terms) * 0.5):
+                continue
+            picked.append(f"{subject_id}__{slug(chosen[ci][0])}")
+            counts[ci] += 1
+            if len(picked) >= 2:
+                break
+        assignment[idx] = picked
+    # Give every concept at least one chunk and tag leftover chunks with the best overlap
+    # or the least-used concept.
+    for idx, picked in enumerate(assignment):
+        if picked:
+            continue
+        chunk_terms = semantic_terms(subject_chunks[idx].text or "")
+        best_ci, best_overlap = 0, 0
+        for ci, terms in enumerate(chosen_terms):
+            overlap = len(terms & chunk_terms)
+            if overlap > best_overlap:
+                best_ci, best_overlap = ci, overlap
+        if best_overlap == 0:
+            best_ci = min(range(len(chosen)), key=lambda ci: counts[ci])
+        assignment[idx] = [f"{subject_id}__{slug(chosen[best_ci][0])}"]
+        counts[best_ci] += 1
+    for ci, (_name, _) in enumerate(chosen):
+        if counts[ci] == 0:
+            idx = min(range(len(assignment)), key=lambda i: len(assignment[i]))
+            assignment[idx] = [f"{subject_id}__{slug(chosen[ci][0])}"]
+            counts[ci] += 1
+
+    topic_id = f"{subject_id}__key_ideas"
+    by_id: dict[str, list[int]] = defaultdict(list)
+    for idx, picked in enumerate(assignment):
+        for cid in picked:
+            if idx not in by_id[cid]:
+                by_id[cid].append(idx)
+    out: list[dict[str, Any]] = []
+    for name, _ in chosen:
+        cid = f"{subject_id}__{slug(name)}"
+        indices = by_id.get(cid, [])
+        if not indices:
+            continue
+        combined = " ".join(subject_chunks[i].text or "" for i in indices)
+        has_formula = bool(re.search(r"[=^]|\\frac|\bdelta\b|∫|∑|√", combined, re.IGNORECASE))
+        out.append({
+            "id": cid,
+            "name": name,
+            "has_formula": has_formula,
+            "topic": topic_id,
+            "chunk_ids": [subject_chunks[i].id for i in indices],
+            "indices": indices,
+        })
+    return out
+
+
 def _fallback_subject_concepts(
     subject_chunks: list[Chunk], subject_id: str
 ) -> tuple[dict[str, dict], dict]:
-    """Deterministic concept/graph fallback when no live extraction model is available.
+    """Deterministic content-derived concept/graph fallback when no live extraction is available."""
+    from app.services.text_match import semantic_terms
 
-    One concept per uploaded source keeps the subject usable in Today, Teach Me,
-    Teach Back, Concept Map and Practice instead of leaving it blank.
-    """
-    from app.ingestion.concepts import slug
-
-    topic_id = f"{subject_id}__general"
+    derived = _fallback_content_concepts(subject_chunks, subject_id)
+    topic_id = f"{subject_id}__key_ideas"
     concepts: dict[str, dict] = {}
-    by_source: dict[str, list[Chunk]] = {}
-    for chunk in subject_chunks:
-        by_source.setdefault(chunk.source, []).append(chunk)
-
-    for source, source_chunks in by_source.items():
-        first = source_chunks[0]
-        title = (first.source_title or Path(source).stem.replace("_", " ").title()).strip()
-        local = slug(title)
-        cid = f"{subject_id}__{local}"
-        if cid in concepts:
-            cid = f"{subject_id}__{local}_{hashlib.sha1(source.encode('utf-8')).hexdigest()[:4]}"
-        concept_ids = [cid]
-        for chunk in source_chunks:
-            chunk.concept_ids = concept_ids
-            chunk.topic = topic_id
+    assignment: list[list[str]] = [[] for _ in subject_chunks]
+    for item in derived:
+        cid = item["id"]
         concepts[cid] = {
-            "name": title or local.replace("_", " ").title(),
-            "has_formula": False,
+            "name": item["name"],
+            "has_formula": item["has_formula"],
             "topic": topic_id,
-            "chunk_ids": [chunk.id for chunk in source_chunks],
+            "chunk_ids": [],
             "subject_id": subject_id,
         }
-
-    topics = [{"id": topic_id, "name": "General", "order": 1, "subject_id": subject_id}]
+        for idx in item["indices"]:
+            if cid not in assignment[idx]:
+                assignment[idx].append(cid)
+    for idx, chunk in enumerate(subject_chunks):
+        picked = assignment[idx]
+        if not picked and concepts:
+            chunk_terms = semantic_terms(chunk.text or "")
+            best_cid = max(
+                concepts,
+                key=lambda cid: len(semantic_terms(concepts[cid]["name"]) & chunk_terms),
+            )
+            picked = [best_cid]
+        # Max 2 concepts per chunk, matching the LLM extraction tagging limit.
+        chunk.concept_ids = picked[:2]
+        chunk.topic = topic_id if picked else None
+        for cid in chunk.concept_ids:
+            if cid in concepts and chunk.id not in concepts[cid]["chunk_ids"]:
+                concepts[cid]["chunk_ids"].append(chunk.id)
+    # Drop concepts that somehow received no chunks.
+    concepts = {cid: cdata for cid, cdata in concepts.items() if cdata["chunk_ids"]}
+    topics = [{"id": topic_id, "name": "Key Ideas", "order": 1, "subject_id": subject_id}] if concepts else []
     return concepts, {"topics": topics, "edges": []}
 
 

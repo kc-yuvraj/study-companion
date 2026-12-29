@@ -37,6 +37,45 @@ def _to_public(q: QuestionFull) -> QuestionPublic:
     )
 
 
+def _live_generate_verified(concept_id: str, req: QuizCreate, index) -> list[QuestionFull]:
+    """Generate and verify a couple of source-grounded questions on demand (live mode only)."""
+    from app.llm import llm_available
+    if not concept_id or not llm_available("gen"):
+        return []
+    try:
+        from app.assessment.generate import generate_questions
+        from app.assessment.verify import verify_question
+        candidates = generate_questions(
+            concept_id=concept_id, n=2, difficulties=[1, 2], types=req.types,
+        )
+    except Exception as exc:
+        logger.warning("On-demand question generation failed for %s: %s", concept_id, exc)
+        return []
+    out: list[QuestionFull] = []
+    for candidate in candidates:
+        source_chunks = [index.get_chunk(cid) for cid in candidate.source_chunk_ids]
+        source_chunks = [c for c in source_chunks if c is not None]
+        if not source_chunks:
+            # Grounding verification needs the cited source text; never accept ungrounded items.
+            source_chunks = [c for c in index.chunks if concept_id in c.concept_ids][:3]
+        if not source_chunks:
+            continue
+        try:
+            verified = verify_question(candidate, source_chunks)
+        except Exception as exc:
+            logger.warning("On-demand question verification failed for %s: %s", candidate.id, exc)
+            continue
+        if not verified.verified:
+            continue
+        try:
+            if hasattr(db, "load_bank_into_db_single"):
+                db.load_bank_into_db_single(verified)
+        except Exception:
+            logger.debug("Could not persist on-demand question %s", verified.id, exc_info=True)
+        out.append(verified)
+    return out
+
+
 def _resolve_candidate_concepts(scope: Any, concepts: dict[str, Any], graph: dict[str, Any]) -> list[str]:
     """Resolve concepts matching the requested scope."""
     if scope.concepts:
@@ -80,43 +119,65 @@ def build_quiz(req: QuizCreate) -> QuizOut:
     # ------------------------------------------------------------------ #
     if req.mode == "diagnostic":
         topics = graph.get("topics", [])
+        diag_live_attempts = 0
         for t in topics:
+            if len(picked_questions) >= req.n_questions:
+                break
             tid = t["id"]
             topic_cids = [cid for cid in candidate_cids if concepts.get(cid, {}).get("topic") == tid]
             if not topic_cids:
                 continue
             # Pick concept with most chunks in this topic
             best_cid = max(topic_cids, key=lambda c: len(concepts[c].get("chunk_ids", [])))
-            q_candidates = db.query_questions(
-                concepts=[best_cid],
-                types=req.types,
-                difficulty=2,
-                exclude_clusters=seen_clusters | picked_clusters,
-                limit=3,
-                subject_id=req.subject_id,
-            )
-            if q_candidates:
-                chosen = q_candidates[0]
-                picked_questions.append(chosen)
-                if chosen.cluster_id:
-                    picked_clusters.add(chosen.cluster_id)
 
-            # For large topics (> 6 concepts), pick a second question
-            if len(topic_cids) > 6 and len(picked_questions) < req.n_questions:
-                second_cid = sorted(topic_cids, key=lambda c: len(concepts[c].get("chunk_ids", [])), reverse=True)[1]
-                q2_candidates = db.query_questions(
-                    concepts=[second_cid],
+            def _find_candidates(cid: str) -> list[QuestionFull]:
+                # Prefer difficulty 2, then accept any available difficulty for the topic.
+                found = db.query_questions(
+                    concepts=[cid],
                     types=req.types,
                     difficulty=2,
                     exclude_clusters=seen_clusters | picked_clusters,
                     limit=3,
                     subject_id=req.subject_id,
                 )
+                if not found:
+                    found = db.query_questions(
+                        concepts=[cid],
+                        types=req.types,
+                        exclude_clusters=seen_clusters | picked_clusters,
+                        limit=3,
+                        subject_id=req.subject_id,
+                    )
+                return found
+
+            q_candidates = _find_candidates(best_cid)
+            if not q_candidates and diag_live_attempts < 2 and len(picked_questions) < req.n_questions:
+                from app.llm import llm_available
+                if llm_available("gen"):
+                    diag_live_attempts += 1
+                    q_candidates = _live_generate_verified(best_cid, req, index)
+            if q_candidates:
+                chosen = q_candidates[0]
+                if chosen.id not in [p.id for p in picked_questions]:
+                    picked_questions.append(chosen)
+                    if chosen.cluster_id:
+                        picked_clusters.add(chosen.cluster_id)
+
+            # For large topics (> 6 concepts), pick a second question
+            if len(topic_cids) > 6 and len(picked_questions) < req.n_questions:
+                second_cid = sorted(topic_cids, key=lambda c: len(concepts[c].get("chunk_ids", [])), reverse=True)[1]
+                q2_candidates = _find_candidates(second_cid)
+                if not q2_candidates and diag_live_attempts < 2:
+                    from app.llm import llm_available
+                    if llm_available("gen"):
+                        diag_live_attempts += 1
+                        q2_candidates = _live_generate_verified(second_cid, req, index)
                 if q2_candidates:
                     chosen2 = q2_candidates[0]
-                    picked_questions.append(chosen2)
-                    if chosen2.cluster_id:
-                        picked_clusters.add(chosen2.cluster_id)
+                    if chosen2.id not in [p.id for p in picked_questions]:
+                        picked_questions.append(chosen2)
+                        if chosen2.cluster_id:
+                            picked_clusters.add(chosen2.cluster_id)
 
     # ------------------------------------------------------------------ #
     # Mode 2 & 3: Weakness & Adaptive Practice / Exam

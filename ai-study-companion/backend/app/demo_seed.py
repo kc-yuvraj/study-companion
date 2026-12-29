@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import shutil
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -54,8 +55,45 @@ def _copy_file(src: Path, dst: Path) -> None:
     shutil.copy2(src, dst)
 
 
+def _refresh_runtime_lessons(seed_dir: Path, data_dir: Path) -> None:
+    """Apply corrected demo lessons without discarding user-created lessons."""
+    seed_lessons_path = seed_dir / "lessons.json"
+    if not seed_lessons_path.exists():
+        return
+    runtime_path = data_dir / "lessons.json"
+    try:
+        seed_lessons = json.loads(seed_lessons_path.read_text(encoding="utf-8"))
+        runtime_lessons = (
+            json.loads(runtime_path.read_text(encoding="utf-8")) if runtime_path.exists() else {}
+        )
+        if not runtime_lessons:
+            _copy_file(seed_lessons_path, runtime_path)
+            return
+        if set(runtime_lessons.keys()) == set(seed_lessons.keys()):
+            # The runtime lessons are still the demo lesson set: refresh them as a unit.
+            _copy_file(seed_lessons_path, runtime_path)
+            return
+        # The runtime file contains extra/custom lessons: only add missing demo lessons.
+        added = False
+        for key, value in seed_lessons.items():
+            if key not in runtime_lessons:
+                runtime_lessons[key] = value
+                added = True
+        if added:
+            tmp = runtime_path.with_name(runtime_path.name + ".tmp")
+            tmp.write_text(json.dumps(runtime_lessons, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, runtime_path)
+    except Exception:
+        logger.warning("Could not refresh demo lessons; keeping runtime lessons", exc_info=True)
+
+
 def sync_seed_files() -> bool:
-    """Copy seed JSON/PDF/page images into runtime data. Returns True if index must rebuild."""
+    """Bootstrap seed JSON/PDF/page images into runtime data. Returns True if index must rebuild.
+
+    Existing runtime course data (chunks/concepts/graph) is never overwritten: it may contain
+    the user's uploaded resources. On a fresh data directory the full seed is copied; on an
+    existing directory only corrected demo lessons and missing assets are filled in.
+    """
     seed_dir = settings.seed_dir
     if not seed_dir.exists():
         logger.warning("Demo seed directory missing: %s", seed_dir)
@@ -67,25 +105,31 @@ def sync_seed_files() -> bool:
     marker = data_dir / ".seed_version"
     old_version = marker.read_text(encoding="utf-8").strip() if marker.exists() else ""
     changed = version != old_version
+    fresh = not (data_dir / "chunks.jsonl").exists()
+    if not changed and not fresh:
+        return False
 
-    # Copy lightweight assets every time only when changed (except bank, which startup syncs).
-    for name in ("chunks.jsonl", "concepts.json", "graph.json", "lessons.json", "subjects.json"):
-        src = seed_dir / name
-        if src.exists():
-            dst = data_dir / name
-            if changed or not dst.exists():
-                _copy_file(src, dst)
+    index_changed = False
+    if fresh:
+        for name in ("chunks.jsonl", "concepts.json", "graph.json", "lessons.json", "subjects.json"):
+            src = seed_dir / name
+            if src.exists():
+                _copy_file(src, data_dir / name)
+        index_changed = True
+    else:
+        _refresh_runtime_lessons(seed_dir, data_dir)
+
     bank_src = seed_dir / "bank.jsonl"
     if bank_src.exists():
         _copy_file(bank_src, data_dir / "bank.jsonl")
 
-    # Uploaded PDFs and rendered source pages.
+    # Uploaded PDFs and rendered source pages: copy only missing files (never overwrite user data).
     uploads_src = seed_dir / "uploads"
     if uploads_src.exists():
         (data_dir / "uploads").mkdir(parents=True, exist_ok=True)
         for src in uploads_src.glob("*"):
             dst = data_dir / "uploads" / src.name
-            if changed or not dst.exists():
+            if not dst.exists():
                 _copy_file(src, dst)
 
     pages_src = seed_dir / "media" / "pages"
@@ -93,11 +137,11 @@ def sync_seed_files() -> bool:
         (data_dir / "media" / "pages").mkdir(parents=True, exist_ok=True)
         for src in pages_src.glob("*"):
             dst = data_dir / "media" / "pages" / src.name
-            if changed or not dst.exists():
+            if not dst.exists():
                 _copy_file(src, dst)
 
     marker.write_text(version, encoding="utf-8")
-    return changed
+    return index_changed
 
 
 def _seed_index_if_needed(force: bool) -> None:

@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowUp, CheckCircle2, ImagePlus, Lightbulb, MessageCircle, Send, Trash2, X, XCircle,
+  ArrowUp, CheckCircle2, ImagePlus, Lightbulb, MessageCircle, RotateCcw, Send, Square, Trash2, Volume2, X, XCircle,
 } from 'lucide-react'
 import { api } from '../api'
 import type {
   ChatMessage, Citation, QuestionPublic, SubjectSummary, SubmitOut,
 } from '../types'
 import { uid } from '../lib/format'
+import { loadPreferences, usePreferences } from '../lib/preferences'
+import { useSpeech } from '../utils/speech'
 import { CitationList } from './Bits'
 import { MathText } from './MathText'
 import { MicButton } from './MicButton'
@@ -45,6 +47,9 @@ function buildSuggestions(names: string[]): string[] {
   if (unique.length === 0) return []
   return SUGGESTION_TEMPLATES.map((template, i) => template(unique[i % unique.length]))
 }
+
+const EMPTY_THREAD: ChatMessage[] = []
+const scopeKeyOf = (subjectId: string | null): string => subjectId ?? 'all'
 
 interface CheckCardProps {
   question: QuestionPublic
@@ -192,17 +197,34 @@ export function AskTutor({ studentId, subjects, initialSubjectId, onOpenSource, 
   const enrolled = subjects.filter((s) => s.enrolled && (s.status ?? 'active') === 'active')
   const defaultSubject = initialSubjectId || enrolled[0]?.subject_id || null
   const [subjectId, setSubjectId] = useState<string | null>(defaultSubject)
-  const [messages, setMessages] = useState<ChatMessage[]>([])
+  // One independent conversation thread per scope ("all" or a subject id) so context
+  // from another course can never leak into the selected scope.
+  const [threads, setThreads] = useState<Record<string, ChatMessage[]>>({})
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
   const [imageFile, setImageFile] = useState<File | null>(null)
   const [imagePreview, setImagePreview] = useState<string | null>(null)
   const [imageError, setImageError] = useState<string | null>(null)
   const [conceptSuggestions, setConceptSuggestions] = useState<string[]>([])
+  const [prefs, updatePrefs] = usePreferences()
+  const { active: speakingKey, speak, stop: stopSpeech } = useSpeech()
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const fileRef = useRef<HTMLInputElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const objectUrlsRef = useRef<Set<string>>(new Set())
+  const scopeKey = scopeKeyOf(subjectId)
+  const messages = threads[scopeKey] ?? EMPTY_THREAD
+  const scopeKeyRef = useRef(scopeKey)
+  const lastAttemptRef = useRef<{
+    scopeKey: string
+    question: string
+    file: File | null
+    history: { role: 'user' | 'assistant'; content: string }[]
+  } | null>(null)
+
+  useEffect(() => {
+    scopeKeyRef.current = scopeKey
+  }, [scopeKey])
 
   const revokeObjectUrl = (url: string | null | undefined) => {
     if (!url || !objectUrlsRef.current.has(url)) return
@@ -276,11 +298,27 @@ export function AskTutor({ studentId, subjects, initialSubjectId, onOpenSource, 
     setImagePreview(url)
   }
 
+  const updateThread = (key: string, updater: (prev: ChatMessage[]) => ChatMessage[]) => {
+    setThreads((prev) => ({ ...prev, [key]: updater(prev[key] ?? EMPTY_THREAD) }))
+  }
+
+  const selectScope = (next: string | null) => {
+    if (busy || next === subjectId) return
+    stopSpeech()
+    setSubjectId(next)
+    setInput('')
+    pickImage(null)
+  }
+
   const clearChat = () => {
     if (busy) return
-    objectUrlsRef.current.forEach((url) => URL.revokeObjectURL(url))
-    objectUrlsRef.current.clear()
-    setMessages([])
+    stopSpeech()
+    // Only clear the current course's thread and revoke its own image previews.
+    messages.forEach((m) => {
+      if (m.imageUrl) revokeObjectUrl(m.imageUrl)
+    })
+    lastAttemptRef.current = null
+    updateThread(scopeKey, () => [])
     setInput('')
     setImageFile(null)
     setImagePreview(null)
@@ -288,43 +326,46 @@ export function AskTutor({ studentId, subjects, initialSubjectId, onOpenSource, 
     inputRef.current?.focus()
   }
 
-  const send = async (textOverride?: string) => {
-    // A suggestion click sends only the suggestion text, never a currently attached image.
-    const useImage = !textOverride && !!imageFile
-    const question = (textOverride ?? input).trim() || (useImage ? 'Explain what this image shows.' : '')
-    if (!question || busy) return
-    if (!textOverride) setInput('')
-    const history = messages.filter((m) => !m.error && !m.pending).slice(-8).map((m) => ({
-      role: m.role, content: m.content,
-    }))
-    const userMsg: ChatMessage = {
-      id: uid('msg'), role: 'user', content: question,
-      imageUrl: useImage ? imagePreview : undefined,
+  const runAttempt = async (
+    targetScopeKey: string,
+    question: string,
+    file: File | null,
+    history: { role: 'user' | 'assistant'; content: string }[],
+    appendUser: boolean,
+    userImageUrl?: string,
+  ) => {
+    // A new reply always stops any reply that is still being read aloud.
+    stopSpeech()
+    const targetSubjectId = targetScopeKey === 'all' ? null : targetScopeKey
+    if (appendUser) {
+      const userMsg: ChatMessage = {
+        id: uid('msg'), role: 'user', content: question, imageUrl: userImageUrl,
+      }
+      updateThread(targetScopeKey, (prev) => [...prev, userMsg])
     }
-    setMessages((prev) => [...prev, userMsg])
     const pendingId = uid('msg')
-    setMessages((prev) => [...prev, { id: pendingId, role: 'assistant', content: '', pending: true }])
+    updateThread(targetScopeKey, (prev) => [...prev, { id: pendingId, role: 'assistant', content: '', pending: true }])
     setBusy(true)
-    const file = useImage ? imageFile : null
-    if (useImage) {
-      // Keep preview URL alive for the user message; the composer preview is cleared.
-      setImageFile(null)
-      setImagePreview(null)
-    }
     try {
       if (file) {
         const res = await api.visionChat(file, studentId, question)
-        setMessages((prev) => prev.map((m) => m.id === pendingId ? {
+        updateThread(targetScopeKey, (prev) => prev.map((m) => m.id === pendingId ? {
           id: pendingId, role: 'assistant', content: res.answer, imageUrl: res.image_url,
         } : m))
+        if (loadPreferences().autoSpeak && res.answer.trim() && scopeKeyRef.current === targetScopeKey) {
+          speak(`msg-${pendingId}`, res.answer)
+        }
       } else {
         const res = await api.chat({
-          student_id: studentId, question, subject_id: subjectId, history,
+          student_id: studentId, question, subject_id: targetSubjectId, history,
         })
-        setMessages((prev) => prev.map((m) => m.id === pendingId ? {
+        // One clear refusal message; any optional outside answer is shown separately.
+        const reply = res.answer
+        updateThread(targetScopeKey, (prev) => prev.map((m) => m.id === pendingId ? {
           id: pendingId,
           role: 'assistant',
-          content: res.covered ? res.answer : (res.outside_note || res.answer),
+          content: reply,
+          outsideNote: res.outside_note || null,
           citations: res.citations,
           concepts: res.concepts,
           covered: res.covered,
@@ -333,15 +374,65 @@ export function AskTutor({ studentId, subjects, initialSubjectId, onOpenSource, 
           error: !res.covered,
         } : m))
         void onRefresh()
+        if (loadPreferences().autoSpeak && reply.trim() && scopeKeyRef.current === targetScopeKey) {
+          speak(`msg-${pendingId}`, res.outside_note ? `${reply} ${res.outside_note}` : reply)
+        }
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : 'The tutor could not answer right now.'
-      setMessages((prev) => prev.map((m) => m.id === pendingId ? {
-        id: pendingId, role: 'assistant', content: message, error: true,
+      updateThread(targetScopeKey, (prev) => prev.map((m) => m.id === pendingId ? {
+        id: pendingId, role: 'assistant', content: message, error: true, failed: true,
       } : m))
     } finally {
       setBusy(false)
-      inputRef.current?.focus()
+      if (scopeKeyRef.current === targetScopeKey) inputRef.current?.focus()
+    }
+  }
+
+  const send = async (textOverride?: string) => {
+    // A suggestion click sends only the suggestion text, never a currently attached image.
+    const useImage = !textOverride && !!imageFile
+    const question = (textOverride ?? input).trim() || (useImage ? 'Explain what this image shows.' : '')
+    if (!question || busy) return
+    if (!textOverride) setInput('')
+    const targetScopeKey = scopeKey
+    const targetMessages = threads[targetScopeKey] ?? EMPTY_THREAD
+    const history = targetMessages.filter((m) => !m.error && !m.pending).slice(-8).map((m) => ({
+      role: m.role, content: m.content,
+    }))
+    const file = useImage ? imageFile : null
+    const previewUrl = useImage ? imagePreview : null
+    if (useImage) {
+      // Keep preview URL alive for the user message; the composer preview is cleared.
+      setImageFile(null)
+      setImagePreview(null)
+    }
+    lastAttemptRef.current = { scopeKey: targetScopeKey, question, file, history }
+    await runAttempt(targetScopeKey, question, file, history, true, previewUrl ?? undefined)
+  }
+
+  const retryLast = async () => {
+    const attempt = lastAttemptRef.current
+    if (!attempt || busy) return
+    updateThread(attempt.scopeKey, (prev) => {
+      const next = [...prev]
+      for (let i = next.length - 1; i >= 0; i -= 1) {
+        if (next[i].role === 'assistant' && next[i].failed) {
+          next.splice(i, 1)
+          break
+        }
+      }
+      return next
+    })
+    await runAttempt(attempt.scopeKey, attempt.question, attempt.file, attempt.history, false)
+  }
+
+  const onMicTranscript = (text: string) => {
+    if (prefs.autoSpeak) {
+      // Voice mode: hands-free — a finished mic transcript is sent straight to the tutor.
+      void send(text)
+    } else {
+      setInput((value) => `${value}${value ? ' ' : ''}${text}`)
     }
   }
 
@@ -360,25 +451,45 @@ export function AskTutor({ studentId, subjects, initialSubjectId, onOpenSource, 
           {enrolled.map((s) => (
             <button
               key={s.subject_id}
+              type="button"
               className={`scope-chip ${subjectId === s.subject_id ? 'is-active' : ''}`}
-              onClick={() => setSubjectId(s.subject_id)}
+              onClick={() => selectScope(s.subject_id)}
+              disabled={busy}
+              title={`Ask from ${s.name} (each course keeps its own chat history)`}
             >
               <span className="subject-dot" style={{ background: s.color }} /> {s.name}
             </button>
           ))}
-          <button className={`scope-chip ${subjectId === null ? 'is-active' : ''}`} onClick={() => setSubjectId(null)}>
+          <button
+            type="button"
+            className={`scope-chip ${subjectId === null ? 'is-active' : ''}`}
+            onClick={() => selectScope(null)}
+            disabled={busy}
+            title="Ask across all active subjects"
+          >
             All subjects
           </button>
         </div>
-        <button
-          type="button"
-          className="btn btn-quiet btn-sm clear-chat-button"
-          onClick={clearChat}
-          disabled={busy || (messages.length === 0 && !imageFile && !input.trim())}
-          title="Clear this conversation and start a new one"
-        >
-          <Trash2 size={14} /> Clear chat
-        </button>
+        <div className="scope-actions">
+          <button
+            type="button"
+            className={`voice-mode-toggle ${prefs.autoSpeak ? 'is-active' : ''}`}
+            aria-pressed={prefs.autoSpeak}
+            onClick={() => updatePrefs({ autoSpeak: !prefs.autoSpeak })}
+            title="Voice mode: microphone answers are sent automatically and replies are spoken aloud"
+          >
+            <Volume2 size={14} /> Voice mode {prefs.autoSpeak ? 'on' : 'off'}
+          </button>
+          <button
+            type="button"
+            className="btn btn-quiet btn-sm clear-chat-button"
+            onClick={clearChat}
+            disabled={busy || (messages.length === 0 && !imageFile && !input.trim())}
+            title="Clear this conversation and start a new one"
+          >
+            <Trash2 size={14} /> Clear chat
+          </button>
+        </div>
       </div>
 
       <div className="chat-scroll">
@@ -415,8 +526,8 @@ export function AskTutor({ studentId, subjects, initialSubjectId, onOpenSource, 
                   ) : (
                     <p>{m.content}</p>
                   )}
-                  {m.role === 'assistant' && m.covered === false && (
-                    <div className="not-covered-note">Not covered in your selected course material.</div>
+                  {m.role === 'assistant' && m.covered === false && m.outsideNote && (
+                    <div className="outside-answer"><MathText text={m.outsideNote} /></div>
                   )}
                   {m.concepts && m.concepts.length > 0 && (
                     <div className="concept-tags">
@@ -435,6 +546,35 @@ export function AskTutor({ studentId, subjects, initialSubjectId, onOpenSource, 
                       question={m.checkQuestion} quizId={m.checkQuizId}
                       onOpenSource={onOpenSource} onRefresh={onRefresh} notify={notify}
                     />
+                  )}
+                  {m.role === 'assistant' && (
+                    <div className="chat-bubble-actions">
+                      {!m.failed && m.content && (
+                        <button
+                          type="button"
+                          className={`bubble-action-btn ${speakingKey === `msg-${m.id}` ? 'is-speaking' : ''}`}
+                          onClick={() => {
+                            if (speakingKey === `msg-${m.id}`) stopSpeech()
+                            else speak(`msg-${m.id}`, m.content)
+                          }}
+                          aria-label={speakingKey === `msg-${m.id}` ? 'Stop reading this reply' : 'Speak this reply aloud'}
+                        >
+                          {speakingKey === `msg-${m.id}`
+                            ? <><Square size={11} fill="currentColor" /> Stop</>
+                            : <><Volume2 size={13} /> Speak</>}
+                        </button>
+                      )}
+                      {m.failed && (
+                        <button
+                          type="button"
+                          className="bubble-action-btn"
+                          onClick={() => void retryLast()}
+                          disabled={busy}
+                        >
+                          <RotateCcw size={12} /> Try again
+                        </button>
+                      )}
+                    </div>
                   )}
                 </>
               )}
@@ -463,9 +603,9 @@ export function AskTutor({ studentId, subjects, initialSubjectId, onOpenSource, 
             />
             <MicButton
               disabled={busy}
-              onTranscript={(t) => setInput((v) => `${v}${v ? ' ' : ''}${t}`)}
+              onTranscript={onMicTranscript}
               onError={notify}
-              label="Dictate your question"
+              label={prefs.autoSpeak ? 'Ask by voice (voice mode)' : 'Dictate your question'}
             />
             <textarea
               ref={inputRef}
@@ -485,6 +625,7 @@ export function AskTutor({ studentId, subjects, initialSubjectId, onOpenSource, 
         {imageError && <p className="field-error">{imageError}</p>}
         <p className="composer-hint">
           Grounded in your course. {subject ? `Scope: ${subject.name}` : 'Scope: all active subjects'}
+          {prefs.autoSpeak ? ' · Voice mode is on: mic answers send automatically and replies are read aloud.' : ''}
         </p>
       </div>
     </div>

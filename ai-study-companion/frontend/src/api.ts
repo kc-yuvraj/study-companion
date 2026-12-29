@@ -170,4 +170,29 @@ export const api = {
     form.append('student_id', studentId)
     return request<VisionSteps>(`/quiz/${encodeURIComponent(quizId)}/questions/${encodeURIComponent(questionId)}/steps`, { method: 'POST', body: form })
   },
+  speak: async (payload: { text: string; voice: string; rate: string }, signal?: AbortSignal): Promise<Blob> => {
+    let resp: Response
+    try {
+      resp = await fetch(`${API_BASE}/voice/speak`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal,
+      })
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') throw err
+      throw new ApiError(0, 'Cannot reach the Study Companion server. Is the backend running?')
+    }
+    if (!resp.ok) {
+      let detail = `Speech request failed (${resp.status})`
+      try {
+        const body = await resp.json()
+        if (typeof body?.detail === 'string') detail = body.detail
+      } catch { /* keep default */ }
+      throw new ApiError(resp.status, detail)
+    }
+    const blob = await resp.blob()
+    if (!blob.size) throw new ApiError(502, 'Speech response was empty.')
+    return blob
+  },
 }

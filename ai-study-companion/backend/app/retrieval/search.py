@@ -25,6 +25,7 @@ from app.config import settings
 from app.llm import chat, embed_texts, llm_available
 from app.retrieval.index import COLLECTION_NAME, get_index
 from app.schemas import Chunk
+from app.services.text_norm import normalize_for_match
 from app.subjects import normalize_subject_id
 
 logger = logging.getLogger(__name__)
@@ -48,6 +49,8 @@ def _get_reranker() -> CrossEncoder:
 class Hit:
     chunk: Chunk
     score: float
+    # Raw CrossEncoder logit when reranking ran; None for RRF-only scores.
+    rerank_score: Optional[float] = None
 
 
 def rewrite_query(question: str, history: list[dict]) -> str:
@@ -146,7 +149,7 @@ def retrieve(
     # 2. BM25 keyword retrieval
     bm25_hits: list[Chunk] = []
     if mode in ("bm25", "hybrid", "hybrid_rerank") and idx.bm25:
-        tokenized_q = re.findall(r"\w+", query.lower())
+        tokenized_q = re.findall(r"\w+", normalize_for_match(query))
         if tokenized_q:
             scores = idx.bm25.get_scores(tokenized_q)
             ranked_indices = np.argsort(scores)[::-1]
@@ -191,7 +194,8 @@ def retrieve(
             reranker = _get_reranker()
             raw_scores = reranker.predict(pairs)
             scored_candidates = [
-                Hit(chunk=c, score=float(raw_scores[i])) for i, c in enumerate(candidates)
+                Hit(chunk=c, score=float(raw_scores[i]), rerank_score=float(raw_scores[i]))
+                for i, c in enumerate(candidates)
             ]
             scored_candidates.sort(key=lambda h: h.score, reverse=True)
         except Exception as exc:

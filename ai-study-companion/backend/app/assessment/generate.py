@@ -205,19 +205,9 @@ def generate_questions(
         logger.warning("generate_questions: retrieve failed (%s); using empty chunks", exc)
 
     if not chunks:
-        # Fallback: mock a single chunk so the LLM still has something
-        chunks = [
-            Chunk(
-                id="mock0001",
-                text=f"Concept: {_concept_name(concept_id)}. "
-                     "No source material available. Generate a general educational question.",
-                type="pdf",
-                source="mock.pdf",
-                source_title="General Knowledge",
-                location={"page": 1},
-                concept_ids=[concept_id],
-            )
-        ]
+        # Never generate ungrounded questions without source evidence.
+        logger.warning("generate_questions: no source chunks for %s; returning no questions", concept_id)
+        return []
 
     # ---------------------------------------------------------------- #
     # 2. Filter types: 'numerical' only if concept has a formula
@@ -314,7 +304,7 @@ def generate_questions(
             }
 
         # Determine topic from first chunk
-        topic = chunks[0].topic or concept_id if chunks else concept_id
+        topic = (chunks[0].topic or concept_id) if chunks else concept_id
 
         try:
             q = QuestionFull(

@@ -1,7 +1,7 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle, ArrowRight, Camera, CheckCircle2, ChevronLeft, ChevronRight,
-  CircleAlert, HelpCircle, Loader2, Send, XCircle,
+  CircleAlert, HelpCircle, Loader2, RotateCcw, Send, XCircle,
 } from 'lucide-react'
 import { api } from '../api'
 import type { Citation, FeedbackItem, QuestionPublic, SubmitOut, VisionSteps } from '../types'
@@ -21,6 +21,7 @@ interface QuizRunnerProps {
   secondaryLabel?: string
   onSecondary?: () => void
   onSubmitted?: () => void | Promise<void>
+  onProgressChange?: (progress: { answered: number; total: number; submitted: boolean }) => void
 }
 
 const verdictLabels: Record<string, string> = {
@@ -51,7 +52,7 @@ function correctAnswerText(fb: FeedbackItem, question: QuestionPublic | undefine
 
 export function QuizRunner({
   quizId, questions, studentId, onOpenSource, notify, actionLabel, onAction,
-  actionBusy = false, secondaryLabel, onSecondary, onSubmitted,
+  actionBusy = false, secondaryLabel, onSecondary, onSubmitted, onProgressChange,
 }: QuizRunnerProps) {
   const [current, setCurrent] = useState(0)
   const [answers, setAnswers] = useState<Record<string, string>>({})
@@ -73,6 +74,10 @@ export function QuizRunner({
     return val.length > 0
   }).length, [questions, answers, numeric])
   const unanswered = questions.length - answeredCount
+
+  useEffect(() => {
+    onProgressChange?.({ answered: answeredCount, total: questions.length, submitted: submitted !== null })
+  }, [answeredCount, questions.length, submitted, onProgressChange])
 
   if (!q) {
     return <div className="empty-state"><h3>No questions available</h3><p>Try a different subject or upload more course material.</p></div>
@@ -328,9 +333,16 @@ export function QuizRunner({
               </div>
               {photoDrag && <span className="photo-drop-hint">Drop your working image here to check it</span>}
               {analysis?.error && (
-                <div className="inline-alert">
+                <div className="inline-alert steps-error" role="alert">
                   <AlertTriangle size={16} />
                   <span>{analysis.error}</span>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm steps-retry"
+                    onClick={() => photoRef.current?.click()}
+                  >
+                    <RotateCcw size={13} /> Try again
+                  </button>
                 </div>
               )}
               {analysis?.data && (
@@ -342,6 +354,12 @@ export function QuizRunner({
                     )}
                   </div>
                   {analysis.data.overall_feedback && <p><MathText text={analysis.data.overall_feedback} /></p>}
+                  {analysis.data.transcription && (
+                    <details className="steps-transcription" open>
+                      <summary>Transcribed working from your photo</summary>
+                      <p><MathText text={analysis.data.transcription} /></p>
+                    </details>
+                  )}
                   {analysis.data.steps.length > 0 && (
                     <ol className="steps-list">
                       {analysis.data.steps.map((s) => (
@@ -354,9 +372,6 @@ export function QuizRunner({
                         </li>
                       ))}
                     </ol>
-                  )}
-                  {analysis.data.transcription && (
-                    <details><summary>What was read from your photo</summary><p><MathText text={analysis.data.transcription} /></p></details>
                   )}
                 </div>
               )}

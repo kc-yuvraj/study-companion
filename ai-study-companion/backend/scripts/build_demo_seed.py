@@ -613,7 +613,7 @@ LESSONS = {
             {"heading": "The second law", "body": "For an isolated system, Delta S_total is greater than or equal to zero. It is zero only for an ideal reversible process. Real spontaneous processes increase total entropy."},
             {"heading": "Local order is allowed", "body": "Open systems such as refrigerators and living cells can lower their own entropy by exporting entropy and consuming energy. The universe's total entropy still rises."},
         ],
-        "example": {"prompt": "A hot reservoir at 500 K transfers 1000 J reversibly to a cold reservoir at 300 K. What is the total entropy change of the two reservoirs?", "steps": ["Hot reservoir loses heat: Delta S_hot = -1000/500 = -2 J/K.", "Cold reservoir gains heat: Delta S_cold = +1000/300 = +3.33 J/K.", "Total: -2 + 3.33 = +1.33 J/K, which is positive (irreversible)."], "answer": "+1.33 J/K"},
+        "example": {"prompt": "A hot reservoir at 500 K transfers 1000 J spontaneously (irreversibly) to a cold reservoir at 300 K through a finite temperature difference. What is the total entropy change of the two reservoirs?", "steps": ["Hot reservoir loses heat: Delta S_hot = -1000/500 = -2 J/K.", "Cold reservoir gains heat: Delta S_cold = +1000/300 = +3.33 J/K.", "Total: -2 + 3.33 = +1.33 J/K. This is positive, so the heat transfer is spontaneous and irreversible."], "answer": "+1.33 J/K"},
         "takeaway": "Isolated system: Delta S_total >= 0. Local systems can become more ordered only by making the surroundings more disordered.",
         "common_mistake": "Applying the second law only to the cold part of a refrigerator.",
         "teach_back_prompt": "Explain entropy and the second law. Then explain how a refrigerator can make its inside colder without violating the law.",
@@ -622,7 +622,7 @@ LESSONS = {
             {"label": "Second law: total entropy of an isolated system cannot decrease", "keywords": ["second law", "total entropy", "never decrease", "not decrease", "greater than", "increase"]},
             {"label": "Refrigerator/cell is open and pays with work/heat exported to surroundings", "keywords": ["open system", "surroundings", "work", "heat", "refrigerator", "local", "outside"]},
         ],
-        "follow_up": "A student says: 'A refrigerator cools its interior, so entropy decreases and the second law is violated.' Correct the student in two or three sentences.",
+        "follow_up": "A student says: 'A refrigerator cools its interior, so entropy decreases and the second law is violated.' Correct the student in one or two sentences.",
         "follow_up_keywords": ["open", "surroundings", "total", "work", "heat", "increase", "not isolated"],
     },
     "thermo__boltzmann": {

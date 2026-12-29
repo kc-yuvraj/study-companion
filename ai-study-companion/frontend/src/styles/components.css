@@ -336,6 +336,11 @@
   font-size: 0.7rem; font-weight: 700; vertical-align: text-top;
 }
 .not-covered-note { font-size: 0.8rem; color: var(--muted); }
+.outside-answer {
+  font-size: 0.86rem; color: var(--text-soft);
+  border-top: 1px dashed var(--border); padding-top: 6px; white-space: pre-wrap;
+}
+.scope-chip:disabled { opacity: 0.65; cursor: not-allowed; }
 .concept-tags { display: flex; flex-wrap: wrap; gap: 5px; }
 .concept-tag { padding: 2px 8px; border-radius: 999px; background: var(--card); border: 1px solid var(--border); font-size: 0.76rem; color: var(--muted); }
 .typing-dots { display: inline-flex; gap: 4px; padding: 4px 0; }
@@ -376,3 +381,51 @@
 .check-result.is-correct .check-result-title > svg { color: var(--success); }
 .check-result.is-wrong .check-result-title > svg { color: var(--warn); }
 .correct-answer { font-size: 0.84rem; color: var(--muted); margin-left: auto; }
+
+/* ---------- Voice output (Speak / Stop) ---------- */
+.scope-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.scope-actions .clear-chat-button { margin-left: 0; }
+.voice-mode-toggle {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 11px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--card); color: var(--muted);
+  font-size: 0.8rem; font-weight: 600;
+}
+.voice-mode-toggle:hover { border-color: var(--border-strong); color: var(--text); }
+.voice-mode-toggle.is-active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+.chat-bubble-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+.bubble-action-btn {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 4px 9px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--card); color: var(--muted);
+  font-size: 0.76rem; font-weight: 700; line-height: 1.2;
+}
+.bubble-action-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.bubble-action-btn.is-speaking { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+.bubble-action-btn:disabled { opacity: 0.55; }
+.chat-row.is-error .bubble-action-btn { background: var(--card); color: var(--warn-text); border-color: var(--border-warn); }
+.lesson-speak-btn { flex: none; white-space: nowrap; }
+.lesson-speak-btn.is-speaking { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+.settings-section .checkbox-row { font-size: 0.85rem; }
+.settings-section .checkbox-row .small { display: block; margin-top: 2px; font-weight: 400; }
+.btn.is-speaking { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+.steps-error { flex-wrap: wrap; }
+.steps-error .steps-retry { margin-left: auto; }
+.steps-transcription {
+  font-size: 0.85rem; color: var(--text-soft);
+  background: var(--bg); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); padding: 9px 11px;
+}
+.steps-transcription summary { cursor: pointer; font-weight: 600; color: var(--text); }
+.steps-transcription p { margin-top: 6px; white-space: pre-wrap; }
+.steps-review details { margin: 0; }
+
+/* ---------- Quiz leave confirmation ---------- */
+.leave-confirm {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  padding: 12px 14px; margin-bottom: 14px;
+  border: 1px solid var(--border-warn); border-radius: var(--radius-sm);
+  background: var(--warn-soft); color: var(--warn-text);
+}
+.leave-confirm p { margin-top: 2px; }
+.leave-confirm-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

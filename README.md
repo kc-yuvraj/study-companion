@@ -1,254 +1,258 @@
 # Study Companion
 
-**Don’t just get the answer. Prove you understand it.**
+**Study Companion** is an AI-powered, source-grounded study app for school and college students. Upload your own course notes (PDF, slides, images, or video), and the app turns them into a personal study workspace: a cited tutor, guided Teach Me lessons, Teach It Back checks, quizzes, flashcards, and a concept map.
 
-Study Companion is a course-grounded AI tutor and learning loop built for students who want durable understanding, not the feeling of understanding. It turns your course notes into a guided loop of:
-
-**Ask from your notes → check the source → take a short quiz → teach it back → follow an adaptive study plan.**
-
-Built by extending the earlier AI Study Companion backend prototype from the Multimodal AI Hackathon into a complete, student-facing product.
+Repository: <https://github.com/kc-yuvraj/study-companion>
 
 ---
 
-## What is new
+## Features
 
-The original repository (baseline commit `ce417b7`) was a backend-only prototype with no frontend, no demo data, a placeholder README, and hardcoded metrics in an evaluation script. This version adds:
-
-- **A complete React + TypeScript student app** served by FastAPI
-- **Grounded tutor chat** with clickable `[n]` citations and a **View original source** modal (page image + exact excerpt + open PDF)
-- **Teach It Back** — the student explains a concept closed-book; the tutor returns multiple strengths and gaps, exactly one follow-up question, source comparison, and a mastery update
-- **Teach Me** — turns a subject, multiple subjects, or a selected set of concepts into a guided path of lessons, quick checks, Teach It Back moments, and review breaks
-- **Prerequisite gate** — weak prerequisites get a booster step before the dependent concept
-- **Backlog** — skipping a task defers it into a visible backlog instead of deleting it; completing the matching Teach It Back clears it
-- **Multi-subject study planner** — exam dates, priorities, daily minutes, mastery and prerequisites produce an interleaved plan; supports one subject or several
-- **Unit-aware numerical grading + structured scientific-notation input**; optional photo-of-work step review via a vision-language model
-- **One-way voice input** on chat, short answers, Teach It Back and follow-ups (browser Web Speech API; optional Sarvam server transcription)
-- **Image input** (PNG/JPG/JPEG) for questions about notes, diagrams or problems
-- **Active study streak** with no harsh loss mechanics
-- **Subject-scoped data** (`subject_id`) across chunks, questions, concepts, retrieval and quiz selection
-- **Real evaluation script** (`backend/eval/run_eval.py`) replacing the old hardcoded “RAGAS” numbers
-- **Built-in demo course** (two original, rights-safe lecture packs) and demo student so a fresh clone works immediately
+- **Grounded Tutor** — ask questions from your uploaded material; answers include clickable citations linking back to the source page/excerpt. Questions outside the selected course are refused instead of hallucinated.
+- **Teach Me** — builds a step-by-step lesson → quick check → Teach It Back session, with prerequisite review when needed.
+- **Teach It Back** — explain a concept in your own words (typed or voice) and get strengths, gaps, and a follow-up question. Works with an LLM or a keyword rubric offline.
+- **Practice** — adaptive quizzes with MCQ, short-answer, numerical and unit-aware grading, handwritten-step photo review, detailed result feedback, a dynamic flashcard deck with Reload, and an interactive Concept Map.
+- **Subjects & Resources** — add/rename/delete subjects, upload/manage/delete resources, drag-and-drop uploads, and timetable settings (exam dates, daily minutes, priority).
+- **Teacher Voice (two-way)** — speak replies and lessons aloud with free neural voices (`edge-tts`), automatic fallback to the browser voice when offline, and browser speech recognition for hands-free Voice mode.
+- **Vision** — upload a photo of notes for tutor image questions, or a photo of handwritten numerical working for per-step feedback. Works with any OpenAI-compatible vision model (NVIDIA NIM or Gemini AI Studio).
+- **Personalization** — Light/Dark/System themes, daily goal, quiz/flashcard defaults, voice and speech-speed settings; preferences saved locally in the browser.
+- **Offline / Demo mode** — runs without API keys using local retrieval models, extractive tutor answers, and deterministic grading fallbacks.
 
 ---
 
-## Why this design?
+## Tech Stack
 
-The product is deliberately built around evidence-based learning principles, not just “chat with a PDF”:
-
-| Design choice | Evidence |
+| Layer | Stack |
 |---|---|
-| Hints and checks instead of answer dumping | Bastani et al. (2025, PNAS) found unfettered GPT-4 access hurt unassisted exam performance; safeguards mitigated the harm |
-| Retrieval practice, quick checks | Roediger & Karpicke (2006): testing improved long-term retention more than restudying |
-| Teach It Back / self-explanation | Bisra et al. (2018) meta-analysis; Chase et al. (2009) protégé effect with teachable agents |
-| Show original source & fade simplification | Kalyuga (2007): expertise reversal — support should fade as knowledge grows |
-| Spaced, interleaved planning | Cepeda et al. (2006); Rohrer et al. (2015) |
-| Hidden tests + active generation instead of passive AI use | Fan et al. (2025): ChatGPT improved essay scores but not transfer; “metacognitive laziness” risk |
+| Backend | Python, FastAPI, Pydantic, SQLite, Qdrant (embedded), rank-bm25, sentence-transformers, PyMuPDF |
+| AI (optional) | OpenAI-compatible providers (NVIDIA NIM primary, OpenCode fallback), Gemini AI Studio vision support, Edge TTS, Sarvam STT (optional) |
+| Frontend | React 19, TypeScript, Vite, lucide-react, KaTeX, hand-written CSS |
+| Tests | pytest, FastAPI TestClient; TypeScript check + Vite build |
 
-These are design principles, not proof that this specific product improves learning. We do not claim an RCT result; see [Evaluation](#evaluation).
+**Requirements:** Python 3.11+ (tested on Python 3.14) and Node.js 20+ (for frontend development/build).
 
 ---
 
-## Quick start (Windows / PowerShell)
+## Quick Start (Windows / PowerShell)
 
-Requires Git, Python 3.12+ (tested on 3.14), and Node 20+ only if rebuilding the frontend.
+The repo contains the backend and frontend under `ai-study-companion/`.
+
+### 1. Backend setup
+
+From the repository root:
 
 ```powershell
-git clone https://github.com/kc-yuvraj/ai-study-companion.git
-cd ai-study-companion
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r ai-study-companion\backend\requirements-build.txt
+```
 
-py -m venv .venv
-.\.venv\Scripts\Activate.ps1
+`requirements-build.txt` includes everything (PDF/slides/video ingestion, vision, voice).
+For a lighter install without video/slide extras, use `requirements-serve.txt`.
 
-# Install backend dependencies
-pip install -r ai-study-companion\backend\requirements-serve.txt
+Optional: create `ai-study-companion\backend\.env` from `ai-study-companion\backend\.env.example` if you want live AI providers. Never commit `.env` — it is gitignored.
 
-# Start the app (backend + prebuilt frontend)
+### 2. Launch the app (recommended for demo)
+
+Open **two PowerShell terminals** from the repository root.
+
+**Terminal 1 — Backend (offline/demo mode, no API keys needed):**
+
+```powershell
+# Force offline/demo mode for this terminal only (overrides any keys in .env)
+$env:GEN_API_KEY = ""; $env:VERIFY_API_KEY = ""; $env:VISION_API_KEY = ""; $env:FALLBACK_API_KEY = ""
+
 cd ai-study-companion\backend
-python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+..\..\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+Wait for `Application startup complete` — the first start takes about 40–60 seconds because the local embedding and reranker models load and are cached locally.
+
+**Terminal 2 — Frontend dev server:**
+
+```powershell
+cd ai-study-companion\frontend
+npm install
+npm run dev
+```
+
+Then open **http://127.0.0.1:5173** in Chrome or Edge.
+
+> The frontend dev server sends API requests to `http://127.0.0.1:8000` by default. To use another backend URL, set `VITE_API_BASE` before `npm run dev`.
+
+### 3. Alternative: single-server mode (prebuilt frontend)
+
+The backend serves the built React app from `frontend/dist` when present:
+
+```powershell
+# Build frontend (only needed after frontend changes)
+cd ai-study-companion\frontend
+npm install
+npm run build
+
+# Start backend only; it serves both API and UI
+cd ..\backend
+..\..\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
 Open **http://127.0.0.1:8000**.
 
-On first start the app:
-1. copies the tracked demo course from `backend/seed/demo` into the ignored `backend/data` runtime directory;
-2. builds the small local retrieval index (downloads `BAAI/bge-small-en-v1.5` and `cross-encoder/ms-marco-MiniLM-L-6-v2` once);
-3. seeds the demo student (`s_demo`, “Ananya”), two subjects, mastery state, streak history and one backlog item.
+### 4. Running with live AI providers
 
-If PowerShell blocks `.venv` activation, use `..\..\.venv\Scripts\python.exe` directly.
-
-### Run modes
-
-| Mode | How | What works |
-|---|---|---|
-| **Demo mode** (default) | Leave API keys blank | Full UI, 18-question quiz bank, citations and source viewer, extracted answers from passages, offline rubric Teach It Back, planner, streak, backlog, unit grading |
-| **Live mode** | Add API keys in `backend/.env` | LLM-written grounded explanations, AI verification, AI-written Teach It Back feedback, AI step/photo review |
-
-> Demo mode answers in chat are extractive summaries from your course, clearly distinct from live AI answers. The sidebar shows which mode is active.
-
----
-
-## API keys (optional for Demo mode)
-
-A ready-to-copy template is at **`ai-study-companion/backend/.env.example`**.
-
-```powershell
-copy ai-study-companion\backend\.env.example ai-study-companion\backend\.env
-```
-
-Fill the keys/models you have:
-
-- **Primary reasoning provider — NVIDIA NIM** (`GEN_BASE_URL`, `GEN_API_KEY`, `GEN_MODEL`)
-  - Use a strong instruct model for tutoring/generation.
-  - Use a second model (ideally another family) for `VERIFY_MODEL`.
-  - Use a vision-language model for `VISION_MODEL` (PNG/JPG input + handwritten numerical steps).
-- **Optional fallback — OpenCode Go** (`FALLBACK_BASE_URL=https://opencode.ai/inference/go/openai/v1`, `FALLBACK_API_KEY`, `FALLBACK_MODEL`). Calls automatically try the fallback when the primary fails. The backend sends the required `x-opencode-session` header and a non-generic User-Agent. Pick a Go model from `https://opencode.ai/inference/go/v1/models` using your key. OpenCode Go is intended for coding-agent traffic, so treat it as a dev/fallback provider rather than the main classroom runtime.
-- **Optional voice — Sarvam** (`SARVAM_API_KEY`, `SARVAM_STT_MODEL`, default `saaras:v4`). Without a key, the UI’s microphone button uses browser Web Speech in Chrome/Edge.
-
-Keys are read server-side only; `.env` is gitignored and never sent to the browser. No provider key is required to explore the demo.
-
----
-
-## Demo course
-
-Original, short, rights-safe lecture notes are generated by `backend/scripts/build_demo_seed.py` and committed under `backend/seed/demo/`:
-
-- **Thermodynamics: Energy, Entropy, and Cycles** — 6 pages / 5 concepts
-- **Calculus I: Limits, Derivatives, and Optimization** — 4 pages / 4 concepts
-- 18 original verified questions (MCQ, short answer, numerical with units)
-- 9 authored micro-lessons and Teach It Back rubrics
-
-Rebuild the seed (optional):
+Put keys in `ai-study-companion\backend\.env` (see `.env.example`), then start the backend **without** emptying the key variables:
 
 ```powershell
 cd ai-study-companion\backend
-python scripts\build_demo_seed.py
+..\..\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-To reset the demo student/progress, stop the server, delete `backend\data\app.db` (generated, ignored), and restart.
+- **Generation:** NVIDIA NIM (`GEN_*`) is the primary tutor/grading model; optional OpenCode fallback (`FALLBACK_*`).
+- **Verification:** `VERIFY_*` adds a second-model citation check; falls back to the generation model if not configured.
+- **Vision:** set `VISION_*`. Gemini AI Studio is supported via its OpenAI-compatible endpoint — uncomment the Gemini lines in `.env.example` and add your key. Recommended for handwritten notes/diagrams.
+- **Voice output:** `/voice/speak` uses `edge-tts` (free, no API key; needs internet) and falls back to the browser's built-in voice automatically.
+- **Voice input:** browser Web Speech API is the default (Chrome/Edge). Optional server-side STT via Sarvam (`SARVAM_*`) is available but not required.
+
+The Today page and Settings modal show whether the app is in **Live** or **Local/Demo** mode.
 
 ---
 
-## Project structure
+## Using the App
+
+1. **Today** — see your next recommended study step, exam countdown, daily schedule, subject progress, and weak topics.
+2. **Subjects & Resources** — add a subject, then upload PDF/PPTX/image/video notes (drag-and-drop or file picker). Existing files can be deleted from the same modal.
+3. **Tutor → Ask** — ask a question from your notes. Each course keeps its own chat history. Use **Speak/Stop** or enable **Voice mode** for hands-free replies.
+4. **Tutor → Teach Me** — choose concepts and build a lesson/quiz/Teach-It-Back session.
+5. **Tutor → Teach It Back** — pick a concept, explain it, and review strengths, gaps, and a follow-up question.
+6. **Practice** — switch between Quizzes, Flashcards, and Concept Map. Quiz types include MCQ, short answer, numerical with units, and photo-of-working review. Leaving an unfinished quiz asks for confirmation.
+7. **Settings** — switch theme (Light/Dark/System), set quiz/flashcard defaults and daily goal, choose voice and speech speed, test the voice, or clear local browser cache.
+
+### Handy URLs when running locally
+
+| Service | URL |
+|---|---|
+| Frontend (dev server) | `http://127.0.0.1:5173` |
+| Backend / API docs (Swagger) | `http://127.0.0.1:8000/docs` |
+| Backend health | `http://127.0.0.1:8000/health` |
+| Built frontend (single-server mode) | `http://127.0.0.1:8000/` |
+
+---
+
+## Offline vs Live behavior
+
+| Capability | Offline / Demo mode | Live mode |
+|---|---|---|
+| Tutor answers | Extractive answer from retrieved chunks + citations | LLM answer grounded in sources + citation verification |
+| Detailed lessons | Authored seed lessons / base lesson fallback | LLM-generated structured detailed lessons (cached on disk) |
+| Short-answer grading | Synonym-aware rubric / keyword matching | LLM rubric grading with quote-backed evidence |
+| Flashcards | Content-based extractive cards | LLM-generated specific cards |
+| Newly uploaded subjects quiz | No auto-generated questions (guidance shown) | Verified question generation from uploaded material |
+| Vision (images/handwriting) | Clear configuration guidance message | OpenAI-compatible vision model (NVIDIA or Gemini) |
+| Voice output | Browser speech synthesis fallback if TTS fails | `edge-tts` neural voices with browser fallback |
+| Voice input | Browser Web Speech API | Browser Web Speech API (Sarvam optional) |
+
+---
+
+## How It Works (short)
+
+1. **Ingest** — documents are parsed into page/section chunks (max 300 words, 40-word overlap, never crossing pages); slides, images, and videos are supported.
+2. **Index** — chunks are embedded with `BAAI/bge-small-en-v1.5`, stored in embedded Qdrant, and indexed with BM25.
+3. **Retrieve** — hybrid dense + BM25 retrieval with reciprocal rank fusion and a cross-encoder reranker (`ms-marco-MiniLM-L-6-v2`).
+4. **Grounded refusal** — a combined reranker + lexical-coverage gate rejects unrelated questions while accepting reading-passage answers whose reranker score alone is modest.
+5. **Concepts & graph** — concepts, topics, and prerequisite edges are extracted per subject (LLM when available, content-derived fallback otherwise) and scoped by subject id.
+6. **Learn** — lessons, Teach It Back, quizzes, flashcards, and the planner all read from the same subject-scoped knowledge index.
+7. **Progress** — mastery is updated with a Bayesian Knowledge Tracing model; attempts, streaks, activity, and backlog are stored in SQLite.
+
+---
+
+## Project Structure
 
 ```text
-ai-study-companion/
-├── README.md                       # this file
-├── ai-study-companion/
-│   ├── backend/
-│   │   ├── app/
-│   │   │   ├── main.py             # FastAPI app + startup seed + frontend serving
-│   │   │   ├── config.py           # providers, models, paths
-│   │   │   ├── llm.py              # API calls, fallback, local embeddings, vision
-│   │   │   ├── db.py               # SQLite: students, quizzes, mastery, backlog, plans, teach-back
-│   │   │   ├── demo_seed.py        # runtime bootstrap of demo data
-│   │   │   ├── subjects.py         # subject ID normalisation
-│   │   │   ├── api/                # chat, ingest, learner, media, quiz + study, vision/voice
-│   │   │   ├── retrieval/          # hybrid retrieval, citations, index
-│   │   │   ├── assessment/         # quiz generation/selection, grading, verification, report
-│   │   │   ├── learner/            # BKT mastery, forgetting decay, single-subject scheduler
-│   │   │   └── services/           # planner, teach_me, teach_back, lessons, progress, text_match
-│   │   ├── seed/demo/              # tracked demo PDFs, page images, JSON data
-│   │   ├── scripts/                # build_demo_seed.py, smoke_test.py, build_kb.py, build_bank.py
-│   │   ├── tests/                  # pytest suite (isolated temp data dir)
-│   │   ├── eval/run_eval.py        # real retrieval/refusal evaluation
-│   │   ├── requirements-serve.txt  # run the app/demo
-│   │   └── requirements-build.txt  # optional offline ingestion/building stack
-│   └── frontend/                   # React + Vite + TypeScript + hand-written CSS
-│       ├── src/                    # views + components + api.ts + styles.css
-│       └── dist/                   # production build served by FastAPI
-└── docs/                           # updated guides + measured evaluation report
+.
+├── README.md
+└── ai-study-companion/
+    ├── backend/
+    │   ├── app/
+    │   │   ├── api/            # FastAPI routes: chat, quiz, learner, study, ingest, vision, media
+    │   │   ├── assessment/     # question generation/selection, grading, flashcards
+    │   │   ├── ingestion/      # PDF, slides, video, image/figure and concept extraction
+    │   │   ├── learner/        # BKT mastery, profile
+    │   │   ├── retrieval/      # index, hybrid search, grounded answering
+    │   │   ├── services/       # planner, Teach Me, Teach Back, detailed lessons, text matching
+    │   │   ├── llm.py          # single LLM/vision gateway (OpenAI-compatible providers)
+    │   │   ├── config.py       # settings (env-driven)
+    │   │   ├── db.py           # SQLite persistence
+    │   │   └── main.py         # FastAPI entry point
+    │   ├── seed/demo/          # demo bootstrap data / automated-test fixtures
+    │   ├── scripts/            # demo seed builder
+    │   ├── tests/              # pytest regression and end-to-end tests
+    │   ├── requirements-build.txt
+    │   ├── requirements-serve.txt
+    │   └── .env.example
+    └── frontend/
+        ├── src/
+        │   ├── components/     # AskTutor, TeachMeRunner, TeachBackRunner, QuizRunner, Flashcards, ConceptMap, etc.
+        │   ├── views/          # Today, Tutor, Practice
+        │   ├── lib/            # preferences, formatting, math helpers
+        │   ├── utils/          # speech playback (TTS + browser fallback)
+        │   └── styles/         # hand-written CSS (base/components/views)
+        ├── dist/               # prebuilt production frontend (served by FastAPI)
+        ├── package.json
+        └── vite.config.ts
 ```
 
----
-
-## Main flows to try
-
-1. **Today** — shows one next best step. On a fresh demo, it highlights *Entropy and the Second Law* as the weak prerequisite behind weaker concepts. Click **Teach me Entropy** or **Quick quiz instead**.
-2. **Study → Ask the tutor** — ask *“Can entropy decrease in a refrigerator?”*; click an inline `[1]` citation or **View original source** to see the page image and excerpt. Answer the inline check question.
-3. **Study → Teach Me** — pick Thermodynamics or a few concepts; the path contains lesson → quick check → Teach It Back → review breaks. Use **Skip for now** on any step to see it move to Backlog.
-4. **Practice** — run a 3–5 question quiz. For numerical questions use the value/exponent/unit fields or upload a photo of your work.
-5. **Teach Back** — explain a concept closed-book (type or dictate), get multiple strengths and gaps, answer the single follow-up, and compare with the original source.
-6. **Plan** — inspect the interleaved multi-subject week, edit exam dates/minutes, add or remove subjects; **New plan** remains flexible.
-7. **Backlog** — sidebar badge; clear skipped items after revisiting them.
-
----
-
-## API overview (new/extended)
-
-Existing API (from the original backend) remains available: `/chat`, `/students`, `/learner/{id}/mastery`, `/schedule`, `/flashcards`, `/graph`, `/topics`, `/quiz`, `/ingest`, `/library`, `/source/{chunk_id}`.
-
-New endpoints:
-
-| Method | Path | Purpose |
-|---|---|---|
-| GET | `/dashboard/{student_id}` | Aggregated home data, next action, weak concepts, mode, streak, backlog count |
-| GET | `/subjects?student_id=` | Catalog + enrolled subjects with mastery and exam countdown |
-| POST / DELETE | `/students/{id}/subjects` | Add/update/remove a subject, exam date, priority, daily minutes |
-| GET | `/plan/{student_id}` | Multi-subject, exam-aware, interleaved study plan |
-| GET | `/backlog/{student_id}` | Open skipped items |
-| POST | `/backlog` / `/backlog/{student_id}/{item_id}/resolve` | Create / clear backlog item |
-| GET / POST | `/streak/{id}`, `/activity` | Active-study streak |
-| POST | `/teach-me/plan` | Build a Teach Me path (with automatic weak-prerequisite boosters) |
-| GET | `/teach-me/{plan_id}` | Serialized plan with progress and current step |
-| POST | `/teach-me/{plan_id}/step/{step_id}/complete` or `/skip` | Advance plan; skipping creates Backlog |
-| GET | `/lesson/{student_id}/{concept_id}` | Lesson, key points, citations, original excerpt |
-| POST | `/teach-back/evaluate` | Evaluate a closed-book explanation (multiple strengths/gaps, one follow-up) |
-| POST | `/teach-back/{session_id}/follow-up` | Evaluate the single follow-up, update mastery, clear backlog |
-| POST | `/vision/chat` | PNG/JPG/JPEG image question (requires vision model) |
-| POST | `/quiz/{quiz_id}/questions/{question_id}/steps` | Review handwritten numerical steps from a photo (requires vision model) |
-| POST | `/voice/transcribe` | Optional Sarvam speech-to-text |
-
----
-
-## Evaluation
-
-Old `eval/run_ragas.py` contained hardcoded values (`faithfulness = 0.94`, etc.) and was removed. The replacement is:
-
-```powershell
-cd ai-study-companion\backend
-python -B eval\run_eval.py
-```
-
-It measures actual retrieval/refusal performance on the 18 seeded questions and 8 off-topic questions, writing `docs/results/evaluation.md` and `.json`. It never reports an invented RAGAS score and does not claim a learning-outcome trial.
-
-**Important:** the 18 in-scope questions were authored alongside the demo pages, so they are not a held-out benchmark. A high score is a wiring/sanity check (does retrieval find the intended page and reject unrelated topics?), not evidence of generalisation. Live answer quality should be evaluated separately once API keys are configured.
-
-**Verified learning-science references**
-
-- Bastani, H. et al. (2025). Generative AI without guardrails can harm learning: Evidence from high school mathematics. *PNAS*, 122(26), e2422633122. https://doi.org/10.1073/pnas.2422633122
-- Kestin, G. et al. (2025). AI tutoring outperforms in-class active learning. *Scientific Reports*, 15, 17458. https://doi.org/10.1038/s41598-025-97652-6
-- Fan, Y. et al. (2025). Beware of metacognitive laziness. *British Journal of Educational Technology*, 56(2), 489–530. https://doi.org/10.1111/bjet.13544
-- Roediger, H. L., & Karpicke, J. D. (2006). Test-enhanced learning. *Psychological Science*, 17(3), 249–255. https://doi.org/10.1111/j.1467-9280.2006.01693.x
-- Bisra, K. et al. (2018). Inducing self-explanation: A meta-analysis. *Educational Psychology Review*, 30, 703–725. https://doi.org/10.1007/s10648-018-9434-x
-- Chase, C. C. et al. (2009). Teachable agents and the protégé effect. *Journal of Science Education and Technology*, 18, 334–352. https://doi.org/10.1007/s10956-009-9180-4
-- Rohrer, D. et al. (2015). Interleaved practice improves mathematics learning. *Journal of Educational Psychology*, 107(3), 900–908. https://doi.org/10.1037/edu0000001
-- Cepeda, N. J. et al. (2006). Distributed practice in verbal recall tasks. *Psychological Bulletin*, 132(3), 354–380. https://doi.org/10.1037/0033-2909.132.3.354
-- Kalyuga, S. (2007). Expertise reversal effect and its implications for learner-tailored instruction. *Educational Psychology Review*, 19, 509–539. https://doi.org/10.1007/s10648-007-9054-3
+Runtime data (`ai-study-companion/backend/data/`: uploads, media, SQLite DB, indexes) and `backend/.env` are gitignored and stay local.
 
 ---
 
 ## Testing
 
+From the repository root:
+
 ```powershell
+# Backend tests (isolated temp data, offline models/hash embeddings)
 cd ai-study-companion\backend
-python -B -m pytest -q
+..\..\.venv\Scripts\python.exe -B -m pytest -q
+
+# Frontend type-check + production build
+cd ..\frontend
+npx tsc --noEmit
+npm run build
 ```
 
-The suite uses an isolated temp data directory, hash embeddings and no network/API calls. It covers BKT, grading (including units and offline rubrics), retrieval scoping, chat + check question, Teach It Back, Teach Me skip/backlog/streak, multi-subject planning, dashboard state, and vision/voice unavailability messages.
+Last verified: **74 backend tests passed** (2 non-fatal warnings), `tsc --noEmit` clean, `npm run build` clean.
 
 ---
 
-## Limitations & honest notes
+## Configuration Reference (`.env.example`)
 
-- Single demo learner; no authentication or multi-tenant security layer (out of scope for this hackathon build).
-- Demo-mode chat answers are extractive passages, not fluent LLM explanations; live quality depends on the configured API model.
-- Vision and server-side voice endpoints return a clear configuration message until keys/models are added.
-- The demo course is small (10 pages); the evaluation is a retrieval/refusal pilot, not a classroom efficacy study.
-- The old PDF/video ingestion path remains in the backend but is not the primary demo flow; ingestion in the UI is intentionally deferred so the core learning loop stays reliable.
-- `ragas` is not installed/used; the fake scoring script was deleted.
+| Group | Variables | Notes |
+|---|---|---|
+| Primary generation | `GEN_BASE_URL`, `GEN_API_KEY`, `GEN_MODEL` | OpenAI-compatible chat model |
+| Verification | `VERIFY_BASE_URL`, `VERIFY_API_KEY`, `VERIFY_MODEL` | Optional second opinion; falls back to generation |
+| Vision | `VISION_BASE_URL`, `VISION_API_KEY`, `VISION_MODEL` | NVIDIA NIM or Gemini AI Studio OpenAI endpoint |
+| Fast model | `FAST_MODEL` | Optional cheaper model for query rewriting |
+| Fallback provider | `FALLBACK_BASE_URL`, `FALLBACK_API_KEY`, `FALLBACK_MODEL`, `VISION_FALLBACK_MODEL` | Optional secondary provider |
+| Voice input (optional) | `SARVAM_API_KEY`, `SARVAM_STT_MODEL` | Browser Web Speech works without this |
+| Retrieval models | `EMBED_MODEL`, `RERANK_MODEL`, `DEVICE` | Local Hugging Face models; downloaded once |
+| Other | `DATA_DIR`, `REFUSE_SCORE_THRESHOLD`, `CORS_ORIGINS`, `NVIDIA_DISABLE_THINKING` | Sensible defaults are set in `app/config.py` |
 
 ---
 
-## AI use disclosure
+## Limitations & Notes
 
-AI coding assistants (OpenCode agent, including this build session) were used for software engineering, UI/CSS, test writing, seed lecture-note drafting, and documentation. The product calls external LLMs only when the user configures API keys; offline Demo mode uses local embeddings, a local reranker and deterministic rubric/heuristic grading. All learning claims are design rationale grounded in cited research, not claims of measured efficacy for this build.
+- **First startup is slow (~40–60s)** while local embedding/reranker models load; subsequent requests are fast.
+- **Offline/demo mode is intentionally limited**: no LLM-generated detailed lessons, no auto-generated quiz questions for brand-new uploads, and simpler semantic grading. Use live keys for the complete experience.
+- **Vision** requires a working vision provider; if it is unconfigured or the provider fails, the app shows a clear retryable error. Gemini AI Studio via its OpenAI-compatible endpoint is recommended for handwriting.
+- **Neural voice** (Edge TTS) needs internet access to the Microsoft speech service; browser speech synthesis is used automatically otherwise. Speech-recognition mic input works best in Chrome or Edge.
+- **Video ingestion** uses `faster-whisper` (`large-v3`) and OpenCV keyframes; first use downloads a large model and needs appropriate CPU/GPU resources. It is not required for text/PDF demos.
+- **NCERT/course PDFs**: upload your own licensed course material; files uploaded locally are not committed to Git.
+- API keys are never committed; keep `.env` local.
+
+---
+
+## Contributing / Development
+
+- Backend uses a single gateway in `app/llm.py` for all model calls — keep providers OpenAI-compatible.
+- Frontend preferences are stored in `localStorage` under `study-companion:preferences`.
+- After frontend changes, run `npm run build` so the single-server (FastAPI-served) frontend stays up to date.
+- Keep runtime data isolated when testing by setting `DATA_DIR` to a temporary directory (the pytest suite does this automatically).

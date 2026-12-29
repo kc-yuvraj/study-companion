@@ -130,10 +130,22 @@ def render_pdf_pages(pdf_path: Path | str, out_dir: Path | str, dpi: int = 110) 
 
 
 def title_from_filename(name: str) -> str:
-    """Convert filename like 'lec3_entropy_v1.mp4' to human title 'Lec3 entropy v1'."""
+    """Convert filename like 'The_French_Revolution.pdf' to a readable title."""
     stem = Path(name).stem
     cleaned = re.sub(r"[_\-]+", " ", stem).strip()
-    return cleaned.capitalize() if cleaned else stem
+    if not cleaned:
+        return stem
+    small = {"a", "an", "and", "as", "at", "but", "by", "for", "from", "in", "of", "on", "or", "the", "to", "vs", "with"}
+    words = cleaned.split()
+    out: list[str] = []
+    for i, word in enumerate(words):
+        if word.isupper() and 2 <= len(word) <= 5:
+            out.append(word)
+        elif i > 0 and word.lower() in small:
+            out.append(word.lower())
+        else:
+            out.append(word[:1].upper() + word[1:])
+    return " ".join(out)
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@ import {
   ArrowLeft, BookOpen, CheckCircle2, ClipboardList, Crosshair, GitBranch, Layers, Play, Target, TriangleAlert,
 } from 'lucide-react'
 import { api } from '../api'
-import type { Citation, QuestionPublic, SubjectSummary, ViewName } from '../types'
+import type { Citation, DashboardData, QuestionPublic, SubjectSummary, ViewName } from '../types'
 import { QuizRunner } from '../components/QuizRunner'
 import { Flashcards } from '../components/Flashcards'
 import { ConceptMap } from '../components/ConceptMap'
@@ -12,6 +12,7 @@ import { QUIZ_LENGTH_OPTIONS, usePreferences } from '../lib/preferences'
 interface PracticeViewProps {
   studentId: string
   subjects: SubjectSummary[]
+  onlineMode?: DashboardData['online_mode']
   onOpenSource: (citation: Citation) => void
   onRefresh: () => void | Promise<void>
   onGo: (view: ViewName) => void
@@ -31,7 +32,7 @@ const MODES: { id: QuizMode; title: string; description: string; icon: React.Rea
 ]
 
 export function PracticeView({
-  studentId, subjects, onOpenSource, onRefresh, onGo, onTeachMe, onTeachBack, onOpenSubjects, notify,
+  studentId, subjects, onlineMode, onOpenSource, onRefresh, onGo, onTeachMe, onTeachBack, onOpenSubjects, notify,
 }: PracticeViewProps) {
   const active = useMemo(
     () => subjects.filter((s) => s.enrolled && (s.status ?? 'active') === 'active'),
@@ -56,6 +57,10 @@ export function PracticeView({
   const [quiz, setQuiz] = useState<{ quizId: string; questions: QuestionPublic[] } | null>(null)
   const [quizProgress, setQuizProgress] = useState<{ answered: number; total: number; submitted: boolean } | null>(null)
   const [confirmLeave, setConfirmLeave] = useState(false)
+  const selectedSubject = active.find((s) => s.subject_id === subjectId) || null
+  const hasQuestionBank = (selectedSubject?.n_questions ?? 0) > 0
+  const canGenerateQuestions = !!onlineMode?.live_llm
+  const questionsReady = hasQuestionBank || canGenerateQuestions
 
   useEffect(() => {
     if (!active.some((s) => s.subject_id === subjectId)) {
@@ -65,6 +70,10 @@ export function PracticeView({
 
   const start = async () => {
     if (!subjectId) { notify('Choose a subject first.'); return }
+    if (!questionsReady) {
+      setError(`No practice questions are ready for ${selectedSubject?.name || 'this subject'} yet. Questions are generated from uploaded material when AI generation is available — try Flashcards or Concept Map for now.`)
+      return
+    }
     setStarting(true)
     setError(null)
     try {
@@ -76,7 +85,7 @@ export function PracticeView({
         const message = mode === 'diagnostic'
           ? 'No diagnostic questions are ready for this subject yet. Questions are generated from your course material when AI generation is available — wait a moment and try again, or use Flashcards.'
           : 'No practice questions are ready for this subject yet. Questions are generated from your uploaded material when AI generation is available — wait a moment and try again, or use Flashcards.'
-        setError(message); notify(message); return
+        setError(message); return
       }
       setQuiz({ quizId: res.quiz_id, questions: res.questions })
       setQuizProgress(null)
@@ -247,11 +256,28 @@ export function PracticeView({
               </div>
             </section>
 
+            {!questionsReady && selectedSubject && (
+              <div className="quiz-guidance" role="status">
+                <TriangleAlert size={16} />
+                <span>
+                  No practice questions are ready for {selectedSubject.name} yet. Questions are generated from
+                  uploaded material when AI generation is available. Try Flashcards or Concept Map for now, or
+                  check back after adding more notes.
+                </span>
+              </div>
+            )}
+
             {error && <div className="inline-alert"><TriangleAlert size={16} /><span>{error}</span></div>}
 
             <div className="practice-start-row">
               <p className="muted small">Questions come from your course material and a verified question bank.</p>
-              <button type="button" className="btn btn-primary btn-lg" onClick={() => void start()} disabled={starting || !subjectId}>
+              <button
+                type="button"
+                className="btn btn-primary btn-lg"
+                onClick={() => void start()}
+                disabled={starting || !subjectId || !questionsReady}
+                title={questionsReady ? undefined : 'No practice questions are available for this subject yet'}
+              >
                 <Play size={17} fill="currentColor" /> {starting ? 'Preparing…' : 'Start quiz'}
               </button>
             </div>

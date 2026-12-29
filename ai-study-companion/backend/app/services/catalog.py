@@ -104,6 +104,10 @@ def subject_summaries(student_id: str) -> list[dict]:
         dte = days_to_exam(exam_date)
         override = str(setting.get("display_name") or "").strip()
         display_name = override or meta.get("name", sid)
+        try:
+            n_questions = len(db.query_questions(subject_id=sid, limit=100000))
+        except Exception:
+            n_questions = 0
         all_subjects.append({
             "subject_id": sid,
             "name": display_name,
@@ -119,6 +123,7 @@ def subject_summaries(student_id: str) -> list[dict]:
             "mastery": avg,
             "n_concepts": len(cids),
             "n_chunks": chunk_counts.get(sid, 0),
+            "n_questions": n_questions,
             "n_mastered": sum(1 for m in masteries.values() if m >= 0.7) if studied_count > 0 else 0,
             "n_attempts": total_attempts,
             "studied_count": studied_count,

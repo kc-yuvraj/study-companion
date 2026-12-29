@@ -242,6 +242,7 @@ export default function App() {
           <PracticeView
             studentId={DEMO_STUDENT_ID}
             subjects={dashboard.subjects}
+            onlineMode={dashboard.online_mode}
             onOpenSource={setSourceCitation}
             onRefresh={() => { void refreshDashboard(true) }}
             onGo={go}

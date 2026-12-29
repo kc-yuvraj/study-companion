@@ -103,6 +103,7 @@ export interface SubjectSummary {
   mastery: number
   n_concepts: number
   n_chunks: number
+  n_questions?: number
   n_mastered: number
   n_attempts?: number
   studied_count?: number

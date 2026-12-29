@@ -37,11 +37,26 @@ def _extractive_flashcard(concept_name: str, chunk_text: str, source_title: str 
     lines = [line.strip() for line in cleaned.split("\n") if line.strip()]
 
     def _is_metadata_line(line: str) -> bool:
-        low = line.lower().strip()
+        raw = line.strip()
+        low = raw.lower()
         if _METADATA_LINE_RE.match(low):
             return True
         if title_norm and (low == title_norm or low.startswith(title_norm)):
             return True
+        # Standalone title/heading lines (e.g. "Photosynthesis: Capturing Light Energy")
+        # are page furniture, not the answer sentence.
+        words = raw.split()
+        alpha = re.findall(r"[A-Za-z][A-Za-z'-]*", raw)
+        if (
+            len(words) <= 14
+            and alpha
+            and not re.search(r"[.!?]$", raw)
+            and "=" not in raw
+            and not re.search(r"\d", raw)
+        ):
+            cap_ratio = sum(1 for w in alpha if w[:1].isupper()) / len(alpha)
+            if cap_ratio >= 0.5 or ":" in raw:
+                return True
         line_terms = semantic_terms(line)
         if title_terms and line_terms and len(line_terms & title_terms) / len(line_terms) >= 0.7:
             return True
@@ -132,6 +147,9 @@ def make_flashcards(
         previous = set(_flashcard_previous.get(scope_key, []))
         fresh = [cid for cid in ranked if cid not in previous]
         reused = [cid for cid in ranked if cid in previous]
+        if len(reused) > 1:
+            # Rotate even when the requested deck covers every concept, so Reload visibly changes.
+            reused = reused[1:] + reused[:1]
         if len(fresh) >= n:
             selected_cids = fresh[:n]
         else:
@@ -179,7 +197,11 @@ def make_flashcards(
         if card is None:
             # Offline/demo fallback: extract the most relevant sentence(s) from the source chunk.
             if lesson.get("summary"):
-                front = f"What is the key idea of {cname}?"
+                front = str(
+                    lesson.get("teach_back_prompt")
+                    or lesson.get("takeaway")
+                    or f"Explain {cname} in your own words."
+                ).strip()
                 back = lesson["summary"]
             else:
                 front, back = _extractive_flashcard(cname, chunk.text, chunk.source_title or "")

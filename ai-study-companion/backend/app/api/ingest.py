@@ -236,8 +236,41 @@ _FALLBACK_WEAK_WORDS = {
     "others", "different", "several", "hundred", "thousand", "four", "five", "six",
     "seven", "eight", "nine", "ten", "sentence", "paragraph", "author", "morning",
     "evening", "night", "day", "time", "place", "thing", "things", "mother", "father",
-    "sister", "brother", "friend", "children", "child",
+    "sister", "brother", "friend", "children", "child", "actually", "indeed", "together",
+    "further", "instead", "dioxide",
 }
+
+
+_FALLBACK_VERBS = {
+    "started", "start", "starts", "sat", "sit", "sits", "looked", "look", "looks", "took",
+    "take", "takes", "saw", "see", "sees", "said", "say", "says", "ran", "run", "runs",
+    "went", "go", "goes", "came", "come", "comes", "began", "begin", "begins", "found",
+    "find", "finds", "heard", "hear", "felt", "feel", "knew", "know", "thought", "think",
+    "made", "make", "makes", "gave", "give", "gives", "told", "tell", "asked", "ask",
+    "answered", "turned", "opened", "closed", "jumped", "fell", "fall", "falls", "stood",
+    "stand", "walked", "hurried", "called", "laughed", "cried", "smiled", "waited",
+    "wondered", "seemed", "happened", "happens", "occurred", "occurs", "uses", "use",
+    "used", "produces", "produce", "converts", "convert", "releases", "release", "splits",
+    "split", "absorbs", "absorb", "affects", "affect", "becomes", "become", "requires",
+    "require", "enters", "enter", "contains", "contain", "includes", "include", "plays",
+    "forms", "form", "shows", "show", "means", "mean", "allows", "allow", "causes",
+    "cause", "helps", "help", "works", "work", "changes", "change", "moves", "move",
+    "grows", "grow", "lives", "live", "dies", "die", "keeps", "keep", "leaves", "leave",
+}
+
+
+def _without_leading_heading(text: str) -> str:
+    """Drop a standalone title line at the top of a page chunk before mining concepts."""
+    lines = [line.strip() for line in (text or "").split("\n") if line.strip()]
+    if not lines:
+        return ""
+    first = lines[0]
+    words = first.split()
+    alpha = re.findall(r"[A-Za-z][A-Za-z'-]*", first)
+    cap_ratio = sum(1 for w in alpha if w[:1].isupper()) / max(1, len(alpha))
+    if len(words) <= 12 and not re.search(r"[.!?]$", first) and (cap_ratio >= 0.5 or ":" in first):
+        lines = lines[1:]
+    return "\n".join(lines)
 
 
 def _fallback_content_concepts(subject_chunks: list[Chunk], subject_id: str) -> list[dict[str, Any]]:
@@ -267,9 +300,10 @@ def _fallback_content_concepts(subject_chunks: list[Chunk], subject_id: str) -> 
     mid_cap_counts: Counter[str] = Counter()
 
     for idx, chunk in enumerate(subject_chunks):
-        text = chunk.text or ""
-        for match in re.finditer(r"\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,}){0,2})\b", text):
-            surface = re.sub(r"\s+", " ", match.group(1)).strip()
+        text = _without_leading_heading(chunk.text or "")
+        # Capitalized multi-word phrases (spaces/tabs only: never merge across a line break).
+        for match in re.finditer(r"\b([A-Z][a-z]{2,}(?:[ \t]+[A-Z][a-z]{2,}){0,2})\b", text):
+            surface = re.sub(r"[ \t]+", " ", match.group(1)).strip()
             words = surface.lower().split()
             # Trim sentence-start words like "The" instead of discarding the whole phrase.
             while words and words[0] in _FALLBACK_STOPWORDS:
@@ -284,6 +318,27 @@ def _fallback_content_concepts(subject_chunks: list[Chunk], subject_id: str) -> 
                 before = text[: match.start()].rstrip()
                 if not before or before[-1] in '.!?"\n:;':
                     continue  # sentence-start capital, handled by the word loop below
+            phrase_counts[key] += 1
+            phrase_display[key][surface] += 1
+            phrase_chunks[key].add(idx)
+        # Proper noun + common noun inside a sentence, e.g. "Calvin cycle" -> "Calvin Cycle".
+        for match in re.finditer(r"\b([A-Z][a-z]{2,})[ \t]+([a-z][a-z]{2,})\b", text):
+            first_word, second_word = match.group(1), match.group(2)
+            before = text[: match.start()].rstrip()
+            if not before or before[-1] in '.!?"\n:;':
+                continue
+            if (
+                first_word.lower() in _FALLBACK_STOPWORDS
+                or second_word in _FALLBACK_STOPWORDS
+                or second_word in _FALLBACK_WEAK_WORDS
+                or second_word in _FALLBACK_VERBS
+                or first_word.lower() in generic_title_tokens
+                or second_word in generic_title_tokens
+                or (first_word.lower() in title_tokens and second_word in title_tokens)
+            ):
+                continue
+            surface = f"{first_word} {second_word[:1].upper()}{second_word[1:]}"
+            key = f"{first_word.lower()} {second_word}"
             phrase_counts[key] += 1
             phrase_display[key][surface] += 1
             phrase_chunks[key].add(idx)

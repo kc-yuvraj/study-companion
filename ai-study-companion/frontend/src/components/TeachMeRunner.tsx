@@ -310,7 +310,7 @@ export function TeachMeRunner({
             <p className="kicker">Teach Me</p>
             <h3>Build a study session</h3>
             <p>
-              Each session has 5–7 steps: a short lesson, a quick check, and a Teach It Back for up to two concepts. Weak prerequisites are reviewed first, and you can skip anything — skipped steps move to Backlog.
+              Each concept becomes a short lesson, a quick check, and a Teach It Back. A one-concept session has 3 steps; a two-concept session usually has 5–7 steps. Weak prerequisites are reviewed first, and you can skip anything — skipped steps move to Backlog.
             </p>
           </div>
         </div>

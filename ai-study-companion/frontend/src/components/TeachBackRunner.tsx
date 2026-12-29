@@ -255,7 +255,7 @@ export function TeachBackRunner({
             <div className="teachback-result">
               <div className="result-toolbar">
                 {result.evaluation_mode === 'offline' && (
-                  <span className="muted small">AI feedback unavailable — using keyword check.</span>
+                  <span className="eval-badge">Offline keyword check</span>
                 )}
                 <button className="btn btn-ghost btn-sm result-retry" onClick={resetAttempt}>
                   <RefreshCw size={14} /> Try again
